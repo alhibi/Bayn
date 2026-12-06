@@ -239,7 +239,7 @@ const CSP = [
   // scripts or event handlers are allowed.
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
-  "font-src 'self'",
+  "font-src 'self' data:",
   "media-src 'self' blob:",
   "connect-src 'self' https: wss: ws:",
   "worker-src 'self' blob:",

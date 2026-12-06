@@ -40,3 +40,6 @@ jobs:
 
       - name: Build Sites bundle
         run: npm run build:sites
+
+      - name: Worker integration (real workerd + temporary D1/R2)
+        run: npm run test:worker

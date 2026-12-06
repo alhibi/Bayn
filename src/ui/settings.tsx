@@ -133,7 +133,7 @@ export function SettingsPanel({ open, onClose }: { open: boolean; onClose: () =>
             {t('common.save')}
           </Button>
         </div>
-        <div className="settings-row">
+        <div className="settings-row settings-language">
           <span className="control-label">{t('settings.language')}</span>
           <Segmented<Locale>
             options={[
