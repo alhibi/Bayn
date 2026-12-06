@@ -85,6 +85,19 @@ redraw rate and reduced-motion preference; the 3D loop pauses when the tab is hi
 Character art is original, code-drawn Canvas2D composed into a depth-tested billboard. No third-party
 character sprites or textures are used.
 
+## Atmosphere and the other person
+
+`src/scene/ambience.ts` derives the light from the visitor's own clock: sunrise and sunset for the
+day of the year, interpolated across seven phases (dawn, morning, midday, afternoon, dusk, night,
+deep night). `world.ts` applies the palette to the sun, the long shadow, the sky cards and the lamp
+glow, and re-samples every minute or when the tab becomes visible. This is a designed model, not a
+physical sky simulation.
+
+`src/scene/traces.ts` builds the small evidence of the partner from durable state alone — warmth on
+a seat, an open book, a pair of slippers — and hides it entirely while the member is `hidden`.
+Arrival is a one-per-session veil guarded by `sessionStorage`, never a per-update animation.
+`src/experience.css` layers these treatments over the base styles and respects reduced motion.
+
 ## Voice
 
 The client records only from an explicit microphone gesture, uploads a Blob with duration and peaks,

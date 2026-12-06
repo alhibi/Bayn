@@ -41,6 +41,12 @@ mistaken for a finished production guarantee.
   native copy edit is still recommended.
 - **Cloud browser testing uses software WebGL.** It produced performance warnings and is not a
   substitute for a physical device.
+- **The living light is a designed model.** Dawn and sunset follow the visitor's clock, but the sky
+  is interpolated rather than simulated: there is no weather, no geolocation lookup, and no shadow
+  from anything except the stylised sun.
+- **The ambience pass was reviewed at phone width only.** Midday, 21:40 and the arrival veil were
+  seen in the cloud browser at ~408 CSS px; the desktop composition and the light at 1440 px have
+  not been re-reviewed since.
 
 ## Verification actually run
 
@@ -56,6 +62,8 @@ mistaken for a finished production guarantee.
   WebSocket frame; the test account was deleted afterwards.
 - Preview browser: sign-in, home creation, character creation, Three.js scene, API collections and
   ticket. Only a Cloudflare WebGL performance warning appeared in the console.
+- Ambience and traces pass: `typecheck`, 13 unit tests and the Sites build are clean; the cloud
+  browser rendered midday, 21:40 and the arrival veil at phone width with no console errors.
 
 **Not covered automatically:** real microphone capture and playback, two physical devices, iOS
 Safari, flaky-network reconnection, long-duration Three.js memory growth, every privacy-control
