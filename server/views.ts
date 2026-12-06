@@ -138,6 +138,7 @@ export function getActivity(homeId: string, userId: string): ActivityView | null
     minutes: row.minutes,
     visibility: row.visibility,
     startedAt: row.started_at,
+    expiresAt: row.minutes ? row.started_at + row.minutes * 60_000 : null,
   };
 }
 

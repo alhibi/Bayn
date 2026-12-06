@@ -1,4 +1,4 @@
-import type { ClientEvent, PresenceView, ServerEvent } from '../../shared/types';
+import type { ClientEvent, PresenceUpdate, PresenceView, ServerEvent } from '../../shared/types';
 
 export type SocketStatus = 'connecting' | 'open' | 'closed';
 
@@ -19,6 +19,57 @@ interface RealtimeMember {
   data?: unknown;
 }
 
+function presenceFor(member: RealtimeMember, at: number): PresenceView {
+  const data = (member.data ?? {}) as { visible?: unknown; lastActiveAt?: unknown };
+  const visible = data.visible !== false;
+  const lastActiveAt =
+    typeof data.lastActiveAt === 'number' && Number.isFinite(data.lastActiveAt)
+      ? data.lastActiveAt
+      : at;
+  const status: PresenceView['status'] = !visible
+    ? 'away'
+    : at - lastActiveAt > 120_000
+      ? 'idle'
+      : 'online';
+  return { status, lastSeenAt: null, lastActiveAt };
+}
+
+/**
+ * A presence snapshot is authoritative for the whole home. Members that were
+ * present in the previous snapshot and are missing from this one must be
+ * emitted as offline, with a last-seen timestamp, instead of quietly keeping
+ * their old online state.
+ *
+ * Pure so the reconciliation rules can be tested without a socket.
+ */
+export function reconcilePresenceSnapshot(
+  previous: Map<string, PresenceView>,
+  members: RealtimeMember[],
+  selfId: string | null,
+  at: number,
+): PresenceUpdate[] {
+  const updates: PresenceUpdate[] = [];
+  const present = new Set<string>();
+  for (const member of members) {
+    if (!member || typeof member.userId !== 'string' || !member.userId) continue;
+    if (selfId && member.userId === selfId) continue;
+    present.add(member.userId);
+    updates.push({ userId: member.userId, ...presenceFor(member, at) });
+  }
+  for (const [userId, presence] of previous) {
+    if (present.has(userId)) continue;
+    if (selfId && userId === selfId) continue;
+    if (presence.status === 'offline') continue;
+    updates.push({
+      userId,
+      status: 'offline',
+      lastSeenAt: at,
+      lastActiveAt: presence.lastActiveAt,
+    });
+  }
+  return updates;
+}
+
 /**
  * One authenticated realtime connection per tab.
  *
@@ -37,6 +88,8 @@ export class Realtime {
   private presenceTimer: number | null = null;
   private ticketAbort: AbortController | null = null;
   private selfId: string | null = null;
+  /** Last complete authoritative snapshot, for offline reconciliation. */
+  private snapshot = new Map<string, PresenceView>();
   private lastActivity = Date.now();
   private lastPresenceAt = 0;
   private lastTypingAt = 0;
@@ -116,6 +169,7 @@ export class Realtime {
     };
 
     ws.onclose = () => {
+      this.snapshot.clear();
       this.stopPresence();
       removeActivityListeners(this.activityHandler, this.visibilityHandler);
       if (this.ws !== ws) return;
@@ -171,7 +225,18 @@ export class Realtime {
       return;
     }
     if (message.type === 'presence') {
-      for (const member of message.members ?? []) this.handlePresence(member);
+      const updates = reconcilePresenceSnapshot(
+        this.snapshot,
+        message.members ?? [],
+        this.selfId,
+        Date.now(),
+      );
+      this.snapshot = new Map(
+        updates
+          .filter((update) => update.status !== 'offline')
+          .map((update) => [update.userId, { ...update }]),
+      );
+      this.handlers.onEvent({ t: 'presence:sync', members: updates });
       return;
     }
     if (message.type === 'presence_update' && message.member) {
@@ -187,23 +252,11 @@ export class Realtime {
   }
 
   private handlePresence(member: RealtimeMember): void {
-    if (!this.selfId || member.userId === this.selfId) return;
-    const data = (member.data ?? {}) as { visible?: unknown; lastActiveAt?: unknown };
-    const visible = data.visible !== false;
-    const lastActiveAt =
-      typeof data.lastActiveAt === 'number' && Number.isFinite(data.lastActiveAt)
-        ? data.lastActiveAt
-        : Date.now();
-    const status: PresenceView['status'] = !visible
-      ? 'away'
-      : Date.now() - lastActiveAt > 120_000
-        ? 'idle'
-        : 'online';
-    this.handlers.onEvent({
-      t: 'presence',
-      userId: member.userId,
-      presence: { status, lastSeenAt: null, lastActiveAt },
-    });
+    if (!member || typeof member.userId !== 'string') return;
+    if (this.selfId && member.userId === this.selfId) return;
+    const presence = presenceFor(member, Date.now());
+    this.snapshot.set(member.userId, presence);
+    this.handlers.onEvent({ t: 'presence', userId: member.userId, presence });
   }
 
   private startPresence(): void {
@@ -260,6 +313,7 @@ export class Realtime {
 
   close(): void {
     this.closed = true;
+    this.snapshot.clear();
     this.stopPresence();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);

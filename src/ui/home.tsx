@@ -173,9 +173,12 @@ export function HomeScreen() {
   const refreshing = useStore((state) => state.refreshing);
   const unread = useStore((state) => state.unread);
   const socket = useStore((state) => state.socket);
+  const sceneRoom = useStore((state) => state.sceneRoom);
+  const partnerSceneRoom = useStore((state) => state.partnerSceneRoom);
   const [moodOpen, setMoodOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [roomsOpen, setRoomsOpen] = useState(false);
   const [giftDraft, setGiftDraft] = useState<{ room: RoomId; nav: string; kind: GiftKind } | null>(null);
   const now = useNow();
   // The threshold moment belongs to a visit, not to every re-render. It is
@@ -205,13 +208,16 @@ export function HomeScreen() {
   const home = session.home;
   const reducedMotion = useReducedMotion(session.user.settings.reducedMotion);
   const room = me.state.room;
+  const inTransit = sceneRoom !== room;
   const waiting = gifts.filter((gift) => gift.toId === me.id && !gift.openedAt);
   const myMood = moodLabel(t, me.mood?.mood);
   const myActivity = activityLabel(t, me.activity);
   const greeting = t(greetingKey(new Date(now).getHours()));
   const dayCount = Math.max(1, Math.floor((now - home.createdAt) / 86_400_000) + 1);
   const timeLabel = clock(now, locale);
-  const roomLabel = t(`home.room.${room}`);
+  const roomLabel = t(`home.room.${sceneRoom}`);
+  const partnerRoom = partnerSceneRoom ?? partner?.state.room;
+  const partnerWalking = Boolean(partner && partnerRoom && partnerRoom !== partner.state.room);
   const phase = phaseAt(new Date(now));
   const traces = partnerTraces(partner, now);
 
@@ -242,6 +248,15 @@ export function HomeScreen() {
         <div className="hud-actions">
           <span className="hud-day">{t('home.dayCount', { count: dayCount })}</span>
           <span className={`socket-dot ${socket === 'open' ? 'on' : ''}`} title={t('connection.connected')} />
+          <button
+            type="button"
+            className="hud-rooms"
+            onClick={() => setRoomsOpen(true)}
+            aria-label={t('home.rooms')}
+          >
+            <Icon name="home" size={13} />
+            <span>{t('home.rooms')}</span>
+          </button>
           <IconButton icon="settings" label={t('home.settings')} onClick={() => store.setPanel('settings')} />
         </div>
       </header>
@@ -264,12 +279,18 @@ export function HomeScreen() {
           <div className="stage-topline">
             <div className="home-greeting" aria-live="polite">
               <span className="eyebrow">{greeting}</span>
-              <p>{t('home.roomNow', { room: roomLabel })}</p>
+              <p>
+                {inTransit
+                  ? t('home.walkingTo', { room: t(`home.room.${room}`) })
+                  : t('home.roomNow', { room: roomLabel })}
+              </p>
               {partner && !partner.state.hidden ? (
                 <span className="home-trace">
-                  {partner.presence.status === 'offline'
-                    ? t('home.traceAway', { room: t(`home.room.${partner.state.room}`) })
-                    : t('home.traceHere', { room: t(`home.room.${partner.state.room}`) })}
+                  {partnerWalking
+                    ? t('home.walkingTo', { room: t(`home.room.${partner.state.room}`) })
+                    : partner.presence.status === 'offline'
+                      ? t('home.traceAway', { room: t(`home.room.${partnerRoom}`) })
+                      : t('home.traceHere', { room: t(`home.room.${partnerRoom}`) })}
                 </span>
               ) : null}
             </div>
@@ -277,7 +298,7 @@ export function HomeScreen() {
             {partner ? (
               <button
                 type="button"
-                className="partner-card"
+                className="partner-card is-compact"
                 onClick={() => store.setPanel('chat')}
                 aria-label={t('home.openChat')}
               >
@@ -289,7 +310,11 @@ export function HomeScreen() {
                   <span className="partner-overline">{t('home.yourPerson')}</span>
                   <strong>{partner.displayName}</strong>
                   <span className="partner-where">
-                    {partner.state.hidden ? t('presence.privateRoom') : t(`home.room.${partner.state.room}`)}
+                    {partner.state.hidden
+                      ? t('presence.privateRoom')
+                      : partnerWalking
+                        ? t('home.walkingTo', { room: t(`home.room.${partner.state.room}`) })
+                        : t(`home.room.${partnerRoom}`)}
                     {partner.mood ? ` · ${moodLabel(t, partner.mood.mood)}` : ''}
                     {partner.activity ? ` · ${activityLabel(t, partner.activity)}` : ''}
                   </span>
@@ -350,27 +375,7 @@ export function HomeScreen() {
           ) : null}
 
           <div className="stage-console">
-            <div className="room-nav" aria-label={t('home.rooms')}>
-              <span className="room-nav-label">{t('home.rooms')}</span>
-              <div className="room-nav-list">
-                {ROOM_ORDER.map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    className={`room-pill ${room === id ? 'active' : ''}`}
-                    aria-current={room === id ? 'true' : undefined}
-                    onClick={() => {
-                      if (room !== id) void store.moveTo(ENTRY[id], 'idle');
-                    }}
-                  >
-                    <span className="room-pill-dot" aria-hidden="true" />
-                    {t(`home.room.${id}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="self-bar">
+            <div className="self-bar is-compact">
               <button
                 type="button"
                 className="self-identity"
@@ -391,14 +396,14 @@ export function HomeScreen() {
               </button>
               <div className="self-actions">
                 <button type="button" className="chip-btn" onClick={() => setMoodOpen(true)}>
-                  <span>{t('home.mood')}</span>
-                  <strong>{myMood ?? t('common.add')}</strong>
-                  {me.mood?.visibility === 'private' ? <Icon name="lock" size={12} /> : null}
+                  <Icon name="moon" size={13} />
+                  <strong>{myMood ?? t('home.mood')}</strong>
+                  {me.mood?.visibility === 'private' ? <Icon name="lock" size={11} /> : null}
                 </button>
                 <button type="button" className="chip-btn" onClick={() => setActivityOpen(true)}>
-                  <span>{t('home.activity')}</span>
-                  <strong>{myActivity ?? t('common.add')}</strong>
-                  {me.activity?.visibility === 'private' ? <Icon name="lock" size={12} /> : null}
+                  <Icon name="spark" size={13} />
+                  <strong>{myActivity ?? t('home.activity')}</strong>
+                  {me.activity?.visibility === 'private' ? <Icon name="lock" size={11} /> : null}
                 </button>
               </div>
             </div>
@@ -422,12 +427,6 @@ export function HomeScreen() {
           onClick={() => store.setPanel('memories')}
         />
         <Tab
-          icon="person"
-          label={t('nav.wardrobe')}
-          active={panel === 'wardrobe'}
-          onClick={() => store.setPanel('wardrobe')}
-        />
-        <Tab
           icon="more"
           label={t('nav.more')}
           active={panel === 'more' || panel === 'settings' || panel === 'customize'}
@@ -438,6 +437,7 @@ export function HomeScreen() {
       <ChatPanel open={panel === 'chat'} onClose={() => store.setPanel(null)} />
       <MemoriesPanel open={panel === 'memories'} onClose={() => store.setPanel(null)} />
       <CharacterPanel open={panel === 'wardrobe'} onClose={() => store.setPanel(null)} />
+      <RoomMapSheet open={roomsOpen} onClose={() => setRoomsOpen(false)} />
       <CustomizePanel open={panel === 'customize'} onClose={() => store.setPanel(null)} />
       <SettingsPanel open={panel === 'settings'} onClose={() => store.setPanel(null)} />
       <MorePanel
@@ -494,6 +494,58 @@ function ArrivalVeil({
         <span className="arrival-phase">{t(`phase.${phase}`)}</span>
       </div>
     </div>
+  );
+}
+
+function RoomMapSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useT();
+  const session = useStore((state) => state.session);
+  const sceneRoom = useStore((state) => state.sceneRoom);
+  if (!session) return null;
+  return (
+    <Sheet
+      open={open}
+      onClose={onClose}
+      title={t('home.rooms')}
+      subtitle={t('home.roomNow', { room: t(`home.room.${sceneRoom}`) })}
+      variant="center"
+    >
+      <div className="room-map">
+        {ROOM_ORDER.map((id) => {
+          const current = sceneRoom === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              className={`room-map-item ${current ? 'current' : ''}`}
+              aria-current={current ? 'true' : undefined}
+              onClick={() => {
+                if (!current) void store.moveTo(ENTRY[id], 'idle');
+                onClose();
+              }}
+            >
+              <span className="room-map-glyph">
+                <Icon
+                  name={
+                    id === 'kitchen' ? 'spark' : id === 'bedroom' ? 'moon' : id === 'balcony' ? 'leaf' : 'home'
+                  }
+                  size={18}
+                />
+              </span>
+              <span className="room-map-copy">
+                <strong>{t(`home.room.${id}`)}</strong>
+                <em>{current ? t('home.youAreHere') : ''}</em>
+              </span>
+              {current ? (
+                <Icon name="check" size={16} />
+              ) : (
+                <Icon name="arrowLeft" size={15} className="more-row-arrow" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </Sheet>
   );
 }
 
@@ -1145,6 +1197,7 @@ function MorePanel({
         </span>
       </div>
       <div className="more-list">
+        <MoreRow icon="person" label={t('nav.wardrobe')} onClick={() => store.setPanel('wardrobe')} />
         <MoreRow icon="home" label={t('home.customize')} onClick={() => store.setPanel('customize')} />
         <MoreRow icon="settings" label={t('home.settings')} onClick={() => store.setPanel('settings')} />
         {!session.partner ? (

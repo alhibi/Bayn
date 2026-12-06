@@ -70,6 +70,11 @@ export function SceneView({
           if (!kind) return;
           void store.placeDecor(room, kind, x, z);
         },
+        onBlocked: () => store.toast('home.noRoute'),
+        onActorArrived: (userId, _nav, room) => {
+          if (userId === latest.current.me.id) store.setSceneRoom(room);
+          else store.setPartnerRoom(room);
+        },
       });
     } catch (error) {
       console.error('[BAYN] the home could not be rendered', error);
@@ -149,8 +154,9 @@ export function SceneView({
   }, [reducedMotion]);
 
   useEffect(() => {
+    // The camera follows the intended room; the displayed room label only
+    // changes when the body actually arrives (onSelfArrived).
     worldRef.current?.focusRoomAnimated(me.state.room);
-    store.setSceneRoom(me.state.room);
   }, [me.state.room]);
 
   const bubbleIds = useMemo(() => bubbles.map((bubble) => bubble.id).join(','), [bubbles]);

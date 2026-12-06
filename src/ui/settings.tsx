@@ -139,6 +139,7 @@ export function SettingsPanel({ open, onClose }: { open: boolean; onClose: () =>
             options={[
               { id: 'en', label: t('settings.english') },
               { id: 'ar', label: t('settings.arabic') },
+              { id: 'de', label: t('settings.german') },
             ]}
             value={session.user.locale}
             onChange={(locale) => {

@@ -1,7 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { SESSION_TTL_MS, passwordIterations } from './config';
 import type { Env } from './env';
-import { now, one, run } from './db';
+import { all, now, one, run } from './db';
 
 export const SESSION_COOKIE = 'bayn_session';
 const MIN_SESSION_TOUCH_MS = 5 * 60 * 1000;
@@ -128,8 +128,12 @@ export async function sessionUser(
   const hash = await sha256(token);
   const row = await one<SessionRow>(
     db,
-    `SELECT u.id, u.email, u.display_name, u.locale, u.settings_json, u.created_at, s.last_seen_at
-     FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.id, u.email, u.display_name,
+            COALESCE(l.locale, u.locale) AS locale,
+            u.settings_json, u.created_at, s.last_seen_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     LEFT JOIN user_locales l ON l.user_id = u.id
      WHERE s.token_hash = ? AND s.expires_at > ?`,
     hash,
     now(),
@@ -211,24 +215,23 @@ export async function hitLimit(
   windowMs: number,
 ): Promise<boolean> {
   const stamp = now();
-  const row = await one<{ count: number; reset_at: number }>(
+  const resetAt = stamp + windowMs;
+  // One statement owns the increment. Concurrent bursts therefore produce a
+  // strictly monotonic count instead of two requests reading the same value
+  // and overwriting each other's increment.
+  const rows = await all<{ count: number }>(
     db,
-    'SELECT count, reset_at FROM auth_attempts WHERE key = ?',
+    `INSERT INTO auth_attempts (key, count, reset_at) VALUES (?, 1, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN auth_attempts.reset_at <= ? THEN 1 ELSE auth_attempts.count + 1 END,
+       reset_at = CASE WHEN auth_attempts.reset_at <= ? THEN excluded.reset_at ELSE auth_attempts.reset_at END
+     RETURNING count`,
     key,
+    resetAt,
+    stamp,
+    stamp,
   );
-  if (!row || row.reset_at <= stamp) {
-    await run(
-      db,
-      `INSERT INTO auth_attempts (key, count, reset_at) VALUES (?, 1, ?)
-       ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`,
-      key,
-      stamp + windowMs,
-    );
-    return true;
-  }
-  const count = row.count + 1;
-  await run(db, 'UPDATE auth_attempts SET count = ? WHERE key = ?', count, key);
-  return count <= limit;
+  return (rows[0]?.count ?? 1) <= limit;
 }
 
 export async function clearLimit(db: D1Database, key: string): Promise<void> {

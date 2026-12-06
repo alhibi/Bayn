@@ -112,9 +112,21 @@ export function createRouter() {
       return json(null, 400, { error: 'Bad request.' });
     }
 
-    // CSRF: mutations must come from the same origin that serves the app.
+    // CSRF policy for cookie-authenticated mutations.
+    //
+    // `Sec-Fetch-Site` is the browser's own attestation of the relationship
+    // between initiator and target; a browser cannot be tricked into saying
+    // `same-origin` for a cross-site request. Any other value is rejected, and
+    // an Origin header that disagrees is always rejected. A request with
+    // neither header is the deliberate non-browser client path (CLI,
+    // integration harness); the session cookie is SameSite=Lax, so a legacy
+    // cross-site browser form cannot carry it on an unsafe method.
     if (method !== 'GET' && method !== 'HEAD') {
       const origin = request.headers.get('origin');
+      const fetchSite = request.headers.get('sec-fetch-site');
+      if (fetchSite && fetchSite !== 'same-origin') {
+        return json(null, 403, { error: 'Cross-origin request rejected.', code: 'bad_origin' });
+      }
       if (origin) {
         try {
           if (new URL(origin).origin !== url.origin) {
@@ -220,17 +232,39 @@ export function createRouter() {
   return { add, handle };
 }
 
-export function securityHeaders(headers: Headers): Headers {
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  // React writes inline style attributes for measured layout; no inline
+  // scripts or event handlers are allowed.
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self'",
+  "media-src 'self' blob:",
+  "connect-src 'self' https: wss: ws:",
+  "worker-src 'self' blob:",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+export function securityHeaders(headers: Headers, secure = false): Headers {
   headers.set('Referrer-Policy', 'no-referrer');
   headers.set('Permissions-Policy', 'microphone=(self), camera=(), geolocation=()');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
+  headers.set('Content-Security-Policy', CSP);
+  if (secure) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   return headers;
 }
 
-export function withSecurityHeaders(response: Response): Response {
+export function withSecurityHeaders(response: Response, secure = false): Response {
   const headers = new Headers(response.headers);
-  securityHeaders(headers);
+  securityHeaders(headers, secure);
   return new Response(response.body, { status: response.status, headers });
 }
 
@@ -238,7 +272,7 @@ export function json(ctx: Ctx | null, status: number, body: unknown): Response {
   const headers = new Headers();
   headers.set('Content-Type', 'application/json; charset=utf-8');
   headers.set('Cache-Control', 'no-store');
-  securityHeaders(headers);
+  securityHeaders(headers, ctx?.url.protocol === 'https:');
   if (ctx) {
     for (const [key, value] of ctx.headers.entries()) headers.set(key, value);
     if (ctx.cookies.length) {
@@ -248,18 +282,69 @@ export function json(ctx: Ctx | null, status: number, body: unknown): Response {
   return new Response(body === null ? null : JSON.stringify(body), { status, headers });
 }
 
+/**
+ * Consume a request body with a hard byte ceiling. Content-Length is only an
+ * early hint: a missing or dishonest header still cannot make the Worker
+ * buffer an unbounded payload. The reader is cancelled as soon as the ceiling
+ * is crossed, so memory use stays bounded by the limit plus one chunk.
+ */
+async function readLimitedBytes(
+  request: Request,
+  limit: number,
+  message: string,
+): Promise<Uint8Array> {
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new ApiError(413, message, 'payload_too_large');
+  }
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new ApiError(413, message, 'payload_too_large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released by cancel */
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 async function readJson(request: Request): Promise<unknown> {
   const type = request.headers.get('content-type') ?? '';
   if (!type.includes('application/json')) {
     throw new ApiError(415, 'Expected application/json.', 'unsupported_media_type');
   }
-  const declared = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > JSON_LIMIT) {
-    throw new ApiError(413, 'That request is too large.', 'payload_too_large');
-  }
-  const text = await request.text();
-  if (text.length > JSON_LIMIT) {
-    throw new ApiError(413, 'That request is too large.', 'payload_too_large');
+  const bytes = await readLimitedBytes(
+    request,
+    JSON_LIMIT,
+    'That request is too large.',
+  );
+  if (bytes.byteLength === 0) return {};
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    throw new ApiError(400, 'Malformed JSON body.', 'bad_json');
   }
   if (!text.trim()) return {};
   try {
@@ -270,15 +355,7 @@ async function readJson(request: Request): Promise<unknown> {
 }
 
 export async function readRawBody(request: Request, limit: number): Promise<Uint8Array> {
-  const declared = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > limit) {
-    throw new ApiError(413, 'That file is too large.', 'payload_too_large');
-  }
-  const buffer = new Uint8Array(await request.arrayBuffer());
-  if (buffer.byteLength > limit) {
-    throw new ApiError(413, 'That file is too large.', 'payload_too_large');
-  }
-  return buffer;
+  return readLimitedBytes(request, limit, 'That file is too large.');
 }
 
 export function str(

@@ -29,11 +29,23 @@ API responses are `no-store`.
 
 Every mutation commits to D1 first. The Worker then publishes the committed event through Realtime.
 A dropped socket is repaired by re-fetching `/api/me` and collection endpoints on the next `ready`;
-reconnect never loses a committed message or duplicates a gift.
+reconnect never loses a committed message or duplicates a gift. Presence snapshots are authoritative:
+members absent from a snapshot are marked offline rather than left frozen.
 
 Messages carry a client-generated `clientId`, enforced by `UNIQUE(home_id, client_id)` and deduped
-in the UI. Voice upload writes the R2 object before the D1 transaction; if the transaction fails the
-object is deleted, and maintenance also removes unreferenced objects.
+in the UI. Pages use an opaque `(created_at, id)` cursor and hydrate reactions and voice metadata in
+a bounded batch rather than one query per message. Voice upload reserves quota in `voice_usage`,
+writes the R2 object, then commits metadata; if the transaction fails the reservation is released and
+the object is deleted, and maintenance also removes unreferenced objects.
+
+### Atomic reads and writes
+
+Rate limits, ritual answers and voice reservations never use read-then-write. A conditional D1
+statement owns the decision: `UPDATE … WHERE used + reserved + ? <= cap RETURNING …` for quota, a
+single conditional increment for limits, and `INSERT … ON CONFLICT DO UPDATE` for ritual answers.
+Activities store an `expires_at` computed from server time; views suppress expired rows and
+maintenance deletes them. JSON and voice bodies are consumed as streams with a byte ceiling, so a
+missing or false `Content-Length` cannot force a full buffer.
 
 ## Database and the two-person invariant
 
@@ -79,8 +91,23 @@ deploy manifest has no cron trigger, the Worker checks at most once per hour on 
 
 `shared/world.ts` is the single geometry source for room extents, camera framing, navigation nodes,
 doors, hitboxes and interactions. The renderer and server validation share it. Characters follow A*
-paths; only destinations are shared, never position streams. Quality adapts to device pixel ratio,
-redraw rate and reduced-motion preference; the 3D loop pauses when the tab is hidden.
+paths; only destinations are shared, never position streams.
+
+Navigation returns a discriminated result (`reachable`/`reason`) instead of a sentinel path. The
+pure `ActorMotion` state machine keeps the current node, target node, status, movement id and route
+version separate. A route advances one segment at a time; a retarget starts from the live
+interpolated position; a completion from an older movement id is ignored; an unreachable target stops
+the body where it stands. The scene reports arrival, and only then do the self/partner room labels
+change. Every doorway carries portal nodes on both sides and hinge/swing metadata, so it is a
+crossing from either room.
+
+Camera state distinguishes `displayedRoom`, `targetRoom` and `transitionState`; picking and taps are
+locked while framing moves, and both adjoining rooms stay visible. Home-style changes mutate cached
+materials and recolor lamp lights in place instead of rebuilding the scene. A demand-based scheduler
+renders only while a camera move, walk, door swing, pan, ambience change or short interaction window
+is active; pan and ambience use delta time, so 60/90/120 Hz do not change speed. The 3D loop settles
+immediately when the document is hidden. Quality adapts to pixel ratio, redraw rate and
+reduced-motion preference.
 
 Character art is original, code-drawn Canvas2D composed into a depth-tested billboard. No third-party
 character sprites or textures are used.
@@ -100,7 +127,13 @@ Arrival is a one-per-session veil guarded by `sessionStorage`, never a per-updat
 
 ## Voice
 
-The client records only from an explicit microphone gesture, uploads a Blob with duration and peaks,
-and releases the microphone on stop or discard. The Worker validates MIME type, size and duration,
-writes to R2, then commits metadata. Playback is authenticated and supports Range so seeking does
-not download the whole object.
+The client records only from an explicit microphone gesture. A monotonic `RecordingClock` owns the
+60-second limit and auto-stop, independent of whether the waveform analyser is available. The
+recorder is generation-guarded: closing chat, hiding the page, `pagehide`, unmounting or failing to
+construct `MediaRecorder` all stop every track, close the audio context and surface an honest error.
+A discarded take is never uploaded.
+
+The Worker validates MIME type, duration and byte size, reserves quota, writes to R2, then commits
+metadata; every failure releases the reservation. Playback is authenticated, `private, no-store`, and
+supports normal, open-ended and suffix Range forms through a tested parser, so seeking does not
+download the whole object.

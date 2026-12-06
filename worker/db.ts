@@ -1,6 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 
-export const SCHEMA_VERSION = '001_workers_initial';
+export const SCHEMA_VERSION = '002_worker_hardening';
+const RITUAL_MIGRATION = '002_ritual_entries';
 
 /**
  * The durable schema is intentionally explicit and idempotent. Sites deploys
@@ -19,10 +20,18 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   display_name TEXT NOT NULL,
-  locale TEXT NOT NULL DEFAULT 'en' CHECK (locale IN ('en','ar')),
+  locale TEXT NOT NULL DEFAULT 'en' CHECK (locale IN ('en','ar','de')),
   settings_json TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
+);
+
+-- Existing databases carry a CHECK that predates German. SQLite cannot alter
+-- that constraint without rebuilding a table referenced by almost everything,
+-- so a German selection is stored here and joined over the legacy column.
+CREATE TABLE IF NOT EXISTS user_locales (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  locale TEXT NOT NULL CHECK (locale IN ('en','ar','de'))
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -113,6 +122,7 @@ CREATE TABLE IF NOT EXISTS member_activity (
   minutes INTEGER,
   visibility TEXT NOT NULL CHECK (visibility IN ('shared','private')),
   started_at INTEGER NOT NULL,
+  expires_at INTEGER,
   PRIMARY KEY (home_id, user_id)
 );
 
@@ -224,6 +234,27 @@ CREATE TABLE IF NOT EXISTS rituals (
   UNIQUE (home_id, kind, period_key)
 );
 
+-- One row per participant per ritual. The composite primary key is the
+-- concurrency boundary: two simultaneous submissions can never overwrite
+-- each other through a read-modify-write JSON column.
+CREATE TABLE IF NOT EXISTS ritual_entries (
+  ritual_id TEXT NOT NULL REFERENCES rituals(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (ritual_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ritual_entries_ritual ON ritual_entries(ritual_id);
+
+-- Atomic accounting for private voice storage. Committed media lives in
+-- used_bytes, while reserved_bytes is capacity held by an upload in flight.
+CREATE TABLE IF NOT EXISTS voice_usage (
+  home_id TEXT PRIMARY KEY REFERENCES homes(id) ON DELETE CASCADE,
+  used_bytes INTEGER NOT NULL DEFAULT 0,
+  reserved_bytes INTEGER NOT NULL DEFAULT 0,
+  reserved_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS room_objects (
   id TEXT PRIMARY KEY,
   home_id TEXT NOT NULL REFERENCES homes(id) ON DELETE CASCADE,
@@ -298,7 +329,34 @@ async function migrate(db: D1Database): Promise<void> {
       await db.prepare(statement).run();
     }
   }
+
+  // CREATE TABLE IF NOT EXISTS cannot add a column to a database that booted
+  // before the column existed, so apply additive columns explicitly.
+  await ensureColumn(db, 'member_activity', 'expires_at', 'INTEGER');
+  await ensureColumn(db, 'voice_usage', 'reserved_at', 'INTEGER NOT NULL DEFAULT 0');
+  // Activities created before the column existed still carry their duration.
+  // Derive their expiry once so an upgrade cannot resurrect an ancient state.
+  await db
+    .prepare(
+      `UPDATE member_activity SET expires_at = started_at + minutes * 60000
+       WHERE expires_at IS NULL AND minutes IS NOT NULL AND minutes > 0`,
+    )
+    .run();
+
   await db.prepare(HOME_MEMBERS_TRIGGER).run();
+
+  // Seed the quota ledger from recordings that predate it. INSERT OR IGNORE
+  // keeps this idempotent and safe under concurrent isolate boots.
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO voice_usage (home_id, used_bytes, reserved_bytes, reserved_at)
+       SELECT home_id, COALESCE(SUM(size_bytes), 0), 0, 0
+       FROM voice_messages GROUP BY home_id`,
+    )
+    .run();
+
+  await migrateRitualEntries(db);
+
   await db
     .prepare('INSERT OR IGNORE INTO _migrations (name, applied_at) VALUES (?, ?)')
     .bind(SCHEMA_VERSION, Date.now())
@@ -306,6 +364,64 @@ async function migrate(db: D1Database): Promise<void> {
   await db
     .prepare('INSERT OR IGNORE INTO maintenance (id, last_at) VALUES (?, ?)')
     .bind('hourly', 0)
+    .run();
+}
+
+async function ensureColumn(
+  db: D1Database,
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  const columns = await all<{ name: string }>(db, `PRAGMA table_info(${table})`);
+  if (columns.some((entry) => entry.name === column)) return;
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
+  } catch (error) {
+    // A second isolate may have added the column between PRAGMA and ALTER.
+    if (!/duplicate column/i.test(String(error))) throw error;
+  }
+}
+
+/**
+ * One-time backfill of legacy `rituals.entries_json` into normalized rows.
+ * Existing entries win on conflict, so a retry can never lose a newer answer.
+ */
+async function migrateRitualEntries(db: D1Database): Promise<void> {
+  const done = await one<{ name: string }>(
+    db,
+    'SELECT name FROM _migrations WHERE name = ?',
+    RITUAL_MIGRATION,
+  );
+  if (done) return;
+  const rows = await all<{ id: string; entries_json: string }>(
+    db,
+    "SELECT id, entries_json FROM rituals WHERE entries_json IS NOT NULL AND entries_json != '[]'",
+  );
+  const statements: D1PreparedStatement[] = [];
+  for (const row of rows) {
+    const entries = parseJson<unknown>(row.entries_json, []);
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const value = entry as { userId?: unknown; text?: unknown; at?: unknown };
+      if (typeof value.userId !== 'string' || typeof value.text !== 'string') continue;
+      if (!value.text.trim()) continue;
+      const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : Date.now();
+      statements.push(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO ritual_entries (ritual_id, user_id, text, at)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .bind(row.id, value.userId, value.text.slice(0, 600), at),
+      );
+    }
+  }
+  if (statements.length) await db.batch(statements);
+  await db
+    .prepare('INSERT OR IGNORE INTO _migrations (name, applied_at) VALUES (?, ?)')
+    .bind(RITUAL_MIGRATION, Date.now())
     .run();
 }
 

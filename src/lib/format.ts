@@ -1,8 +1,14 @@
 import type { Locale } from '../../shared/types';
 
+function intlLocale(locale: Locale): string {
+  if (locale === 'ar') return 'ar';
+  if (locale === 'de') return 'de-DE';
+  return 'en';
+}
+
 export function clock(timestamp: number, locale: Locale): string {
   try {
-    return new Intl.DateTimeFormat(locale === 'ar' ? 'ar' : 'en', {
+    return new Intl.DateTimeFormat(intlLocale(locale), {
       hour: 'numeric',
       minute: '2-digit',
     }).format(timestamp);
@@ -17,11 +23,10 @@ export function dayLabel(timestamp: number, locale: Locale): string {
   const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
   const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
   const diff = Math.round((startOfToday - startOfDate) / 86_400_000);
-  const ar = locale === 'ar';
-  if (diff === 0) return ar ? 'اليوم' : 'Today';
-  if (diff === 1) return ar ? 'أمس' : 'Yesterday';
+  if (diff === 0) return locale === 'ar' ? 'اليوم' : locale === 'de' ? 'Heute' : 'Today';
+  if (diff === 1) return locale === 'ar' ? 'أمس' : locale === 'de' ? 'Gestern' : 'Yesterday';
   try {
-    return new Intl.DateTimeFormat(ar ? 'ar' : 'en', {
+    return new Intl.DateTimeFormat(intlLocale(locale), {
       day: 'numeric',
       month: 'long',
       ...(date.getFullYear() !== today.getFullYear() ? { year: 'numeric' } : {}),
@@ -33,16 +38,19 @@ export function dayLabel(timestamp: number, locale: Locale): string {
 
 export function relative(timestamp: number, locale: Locale): string {
   const diff = Date.now() - timestamp;
-  const ar = locale === 'ar';
-  if (diff < 60_000) return ar ? 'الآن' : 'just now';
+  if (diff < 60_000) {
+    return locale === 'ar' ? 'الآن' : locale === 'de' ? 'gerade eben' : 'just now';
+  }
   if (diff < 3_600_000) {
     const mins = Math.floor(diff / 60_000);
-    if (ar) return `قبل ${mins} دقيقة`;
+    if (locale === 'ar') return `قبل ${mins} دقيقة`;
+    if (locale === 'de') return `vor ${mins} Min.`;
     return `${mins} min ago`;
   }
   if (diff < 86_400_000) {
     const hours = Math.floor(diff / 3_600_000);
-    if (ar) return `قبل ${hours} ساعة`;
+    if (locale === 'ar') return `قبل ${hours} ساعة`;
+    if (locale === 'de') return `vor ${hours} Std.`;
     return `${hours} h ago`;
   }
   return dayLabel(timestamp, locale);
@@ -57,7 +65,7 @@ export function duration(ms: number): string {
 
 export function shortDate(timestamp: number, locale: Locale): string {
   try {
-    return new Intl.DateTimeFormat(locale === 'ar' ? 'ar' : 'en', {
+    return new Intl.DateTimeFormat(intlLocale(locale), {
       day: 'numeric',
       month: 'short',
     }).format(timestamp);
@@ -68,7 +76,7 @@ export function shortDate(timestamp: number, locale: Locale): string {
 
 export function fullDate(timestamp: number, locale: Locale): string {
   try {
-    return new Intl.DateTimeFormat(locale === 'ar' ? 'ar' : 'en', {
+    return new Intl.DateTimeFormat(intlLocale(locale), {
       weekday: 'long',
       day: 'numeric',
       month: 'long',

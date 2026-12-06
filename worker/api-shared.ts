@@ -1,6 +1,7 @@
 import type {
   GiftKind,
   MemoryView,
+  MessagePage,
   MessageView,
   RitualKind,
   WishCategory,
@@ -9,6 +10,7 @@ import type {
 import { NAV_BY_ID, RITUAL_PROMPTS } from '../shared/world';
 import { hitLimit } from './auth';
 import { voiceHomeMaxBytes, voiceMaxBytes, voiceMaxMs } from './config';
+import { decodeMessageCursor, encodeMessageCursor } from './cursor';
 import { all, newId, now, one, run } from './db';
 import {
   ApiError,
@@ -23,6 +25,8 @@ import { publish } from './realtime';
 import { extensionFor, saveVoiceFile, voiceKey, voiceResponse } from './storage';
 import {
   getMessage,
+  hydrateMessages,
+  ritualEntriesFor,
   serializeGift,
   serializeMemory,
   serializeRitual,
@@ -46,6 +50,53 @@ function body(ctx: Ctx): Record<string, unknown> {
 
 const REACTIONS = ['❤️', '🌿', '☕', '✨', '😌', '🫂', '🌙', '😂'];
 
+const VOICE_FULL = 'This home has reached its voice storage limit.';
+
+/**
+ * Hold capacity before the body is consumed. The conditional UPDATE is the
+ * race boundary: two concurrent uploads can never both pass on the same free
+ * bytes, because the check and the increment are one statement.
+ */
+async function reserveVoiceBytes(
+  db: Ctx['db'],
+  homeId: string,
+  bytes: number,
+  limit: number,
+): Promise<boolean> {
+  if (bytes <= 0) return true;
+  await run(
+    db,
+    `INSERT OR IGNORE INTO voice_usage (home_id, used_bytes, reserved_bytes, reserved_at)
+     VALUES (?, 0, 0, 0)`,
+    homeId,
+  );
+  const result = await run(
+    db,
+    `UPDATE voice_usage SET reserved_bytes = reserved_bytes + ?, reserved_at = ?
+     WHERE home_id = ? AND used_bytes + reserved_bytes + ? <= ?`,
+    bytes,
+    now(),
+    homeId,
+    bytes,
+    limit,
+  );
+  return result.changes > 0;
+}
+
+async function releaseVoiceBytes(
+  db: Ctx['db'],
+  homeId: string,
+  bytes: number,
+): Promise<void> {
+  if (bytes <= 0) return;
+  await run(
+    db,
+    'UPDATE voice_usage SET reserved_bytes = MAX(0, reserved_bytes - ?) WHERE home_id = ?',
+    bytes,
+    homeId,
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Text messages                                                       */
 /* ------------------------------------------------------------------ */
@@ -54,20 +105,54 @@ router.add('GET', '/api/messages', async (ctx) => {
   const membership = requireMembership(ctx);
   const limitRaw = Number(ctx.query.get('limit') ?? 40);
   const limit = Math.max(1, Math.min(60, Number.isFinite(limitRaw) ? limitRaw : 40));
+  const cursorRaw = ctx.query.get('cursor');
+  const cursor = decodeMessageCursor(cursorRaw);
+  if (cursorRaw && !cursor) {
+    throw new ApiError(400, 'Invalid conversation cursor.', 'invalid_cursor');
+  }
+  // `before` remains only as a legacy timestamp fallback; new clients use the
+  // compound cursor so two messages sharing a millisecond cannot be skipped.
   const before = Number(ctx.query.get('before') ?? 0);
-  const rows = await all<MessageRow>(
-    ctx.db,
-    `SELECT * FROM messages
-     WHERE home_id = ? ${before > 0 ? 'AND created_at < ?' : ''}
-     ORDER BY created_at DESC LIMIT ?`,
-    membership.homeId,
-    ...(before > 0 ? [before] : []),
-    limit,
-  );
-  return {
-    messages: await Promise.all(rows.reverse().map((row) => getMessage(ctx.db, row.id))),
+  let rows: MessageRow[];
+  if (cursor) {
+    rows = await all<MessageRow>(
+      ctx.db,
+      `SELECT * FROM messages
+       WHERE home_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+       ORDER BY created_at DESC, id DESC LIMIT ?`,
+      membership.homeId,
+      cursor.createdAt,
+      cursor.createdAt,
+      cursor.id,
+      limit,
+    );
+  } else if (Number.isFinite(before) && before > 0) {
+    rows = await all<MessageRow>(
+      ctx.db,
+      `SELECT * FROM messages WHERE home_id = ? AND created_at < ?
+       ORDER BY created_at DESC, id DESC LIMIT ?`,
+      membership.homeId,
+      before,
+      limit,
+    );
+  } else {
+    rows = await all<MessageRow>(
+      ctx.db,
+      `SELECT * FROM messages WHERE home_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT ?`,
+      membership.homeId,
+      limit,
+    );
+  }
+  const oldest = rows[rows.length - 1];
+  const page: MessagePage = {
+    messages: (await hydrateMessages(ctx.db, rows)).reverse(),
     hasMore: rows.length === limit,
+    nextCursor: oldest
+      ? encodeMessageCursor({ createdAt: oldest.created_at, id: oldest.id })
+      : null,
   };
+  return page;
 });
 
 router.add('POST', '/api/messages', async (ctx) => {
@@ -164,21 +249,32 @@ router.add('DELETE', '/api/messages/:id', async (ctx) => {
   if (message.sender_id !== user.id) {
     throw new ApiError(403, 'You can only delete your own messages.', 'forbidden');
   }
-  const voice = await one<{ file_name: string }>(
+  const voice = await one<{ file_name: string; size_bytes: number }>(
     ctx.db,
-    'SELECT file_name FROM voice_messages WHERE message_id = ?',
+    'SELECT file_name, size_bytes FROM voice_messages WHERE message_id = ?',
     message.id,
   );
   if (voice) {
     await ctx.env.FILES.delete(voice.file_name).catch(() => undefined);
-    await run(ctx.db, 'DELETE FROM voice_messages WHERE message_id = ?', message.id);
+    await ctx.db.batch([
+      ctx.db.prepare('DELETE FROM voice_messages WHERE message_id = ?').bind(message.id),
+      ctx.db
+        .prepare(
+          'UPDATE voice_usage SET used_bytes = MAX(0, used_bytes - ?) WHERE home_id = ?',
+        )
+        .bind(voice.size_bytes, membership.homeId),
+      ctx.db
+        .prepare('UPDATE messages SET deleted_at = ?, body = NULL WHERE id = ?')
+        .bind(now(), message.id),
+    ]);
+  } else {
+    await run(
+      ctx.db,
+      'UPDATE messages SET deleted_at = ?, body = NULL WHERE id = ?',
+      now(),
+      message.id,
+    );
   }
-  await run(
-    ctx.db,
-    'UPDATE messages SET deleted_at = ?, body = NULL WHERE id = ?',
-    now(),
-    message.id,
-  );
   publish(ctx, { t: 'message:delete', id: message.id });
   return { ok: true };
 });
@@ -245,36 +341,55 @@ router.add(
     );
     if (existing) return { message: await getMessage(ctx.db, existing.id), duplicate: true };
 
-    const used =
-      (
-        await one<{ bytes: number }>(
-          ctx.db,
-          'SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM voice_messages WHERE home_id = ?',
-          membership.homeId,
-        )
-      )?.bytes ?? 0;
-    const declared = Number(ctx.request.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > 0 && used + declared > voiceHomeMaxBytes(ctx.env)) {
-      throw new ApiError(507, 'This home has reached its voice storage limit.', 'voice_quota');
+    const maxBytes = voiceMaxBytes(ctx.env);
+    const homeLimit = voiceHomeMaxBytes(ctx.env);
+    const declaredRaw = Number(ctx.request.headers.get('content-length'));
+    const declared = Number.isFinite(declaredRaw) && declaredRaw > 0 ? declaredRaw : null;
+    // Reserve the declared size when it is honest, otherwise the whole cap,
+    // then reconcile to the bytes actually streamed.
+    let reserved = Math.min(maxBytes, declared ?? maxBytes);
+    if (!(await reserveVoiceBytes(ctx.db, membership.homeId, reserved, homeLimit))) {
+      throw new ApiError(507, VOICE_FULL, 'voice_quota');
     }
 
-    const data = await readRawBody(ctx.request, voiceMaxBytes(ctx.env));
+    let data: Uint8Array;
+    try {
+      data = await readRawBody(ctx.request, maxBytes);
+    } catch (error) {
+      await releaseVoiceBytes(ctx.db, membership.homeId, reserved);
+      throw error;
+    }
     if (data.byteLength < 512) {
+      await releaseVoiceBytes(ctx.db, membership.homeId, reserved);
       throw new ApiError(400, 'The recording was empty.', 'empty_audio');
     }
-    if (used + data.byteLength > voiceHomeMaxBytes(ctx.env)) {
-      throw new ApiError(507, 'This home has reached its voice storage limit.', 'voice_quota');
+    const actualBytes = data.byteLength;
+    if (actualBytes > reserved) {
+      const extra = actualBytes - reserved;
+      if (!(await reserveVoiceBytes(ctx.db, membership.homeId, extra, homeLimit))) {
+        await releaseVoiceBytes(ctx.db, membership.homeId, reserved);
+        throw new ApiError(507, VOICE_FULL, 'voice_quota');
+      }
+      reserved = actualBytes;
+    } else if (actualBytes < reserved) {
+      await releaseVoiceBytes(ctx.db, membership.homeId, reserved - actualBytes);
+      reserved = actualBytes;
     }
 
     const messageId = newId();
     const voiceId = newId();
     const key = voiceKey(membership.homeId, voiceId, ext);
     const createdAt = now();
-    await saveVoiceFile(ctx.env.FILES, key, data, mime, {
-      homeId: membership.homeId,
-      voiceId,
-      messageId,
-    });
+    try {
+      await saveVoiceFile(ctx.env.FILES, key, data, mime, {
+        homeId: membership.homeId,
+        voiceId,
+        messageId,
+      });
+    } catch (error) {
+      await releaseVoiceBytes(ctx.db, membership.homeId, reserved);
+      throw error;
+    }
     try {
       await ctx.db.batch([
         ctx.db
@@ -306,8 +421,24 @@ router.add(
              ON CONFLICT(home_id, user_id) DO UPDATE SET last_read_at = excluded.last_read_at`,
           )
           .bind(membership.homeId, user.id, createdAt),
+        ctx.db
+          .prepare(
+            `UPDATE voice_usage SET
+               reserved_bytes = MAX(0, reserved_bytes - ?),
+               used_bytes = used_bytes + ?,
+               reserved_at = CASE WHEN reserved_bytes - ? <= 0 THEN 0 ELSE reserved_at END
+             WHERE home_id = ?`,
+          )
+          .bind(actualBytes, actualBytes, actualBytes, membership.homeId),
       ]);
     } catch (error) {
+      await ctx.db
+        .prepare(
+          'UPDATE voice_usage SET reserved_bytes = MAX(0, reserved_bytes - ?) WHERE home_id = ?',
+        )
+        .bind(actualBytes, membership.homeId)
+        .run()
+        .catch(() => undefined);
       await ctx.env.FILES.delete(key).catch(() => undefined);
       throw error;
     }
@@ -750,7 +881,14 @@ router.add('GET', '/api/rituals', async (ctx) => {
     dayKey(),
     weekKey(),
   );
-  return { rituals: rows.map(serializeRitual), day: dayKey() };
+  const entries = await ritualEntriesFor(
+    ctx.db,
+    rows.map((row) => row.id),
+  );
+  return {
+    rituals: rows.map((row) => serializeRitual(row, entries.get(row.id) ?? [])),
+    day: dayKey(),
+  };
 });
 
 router.add('POST', '/api/rituals', async (ctx) => {
@@ -777,18 +915,31 @@ router.add('POST', '/api/rituals', async (ctx) => {
     period,
   );
   if (!row) throw new ApiError(500, 'Could not open that ritual.', 'server_error');
-  const entries = (
-    JSON.parse(row.entries_json) as { userId: string; text: string; at: number }[]
-  ).filter((entry) => entry.userId !== user.id);
-  if (text) entries.push({ userId: user.id, text, at: now() });
-  await run(
-    ctx.db,
-    'UPDATE rituals SET entries_json = ?, updated_at = ? WHERE id = ?',
-    JSON.stringify(entries),
-    now(),
-    row.id,
-  );
-  const ritual = serializeRitual({ ...row, entries_json: JSON.stringify(entries) });
+  if (text) {
+    // One atomic row per participant. Concurrent answers can never overwrite
+    // each other, because no request reads and rewrites the other's entry.
+    await run(
+      ctx.db,
+      `INSERT INTO ritual_entries (ritual_id, user_id, text, at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(ritual_id, user_id) DO UPDATE SET
+         text = excluded.text, at = excluded.at`,
+      row.id,
+      user.id,
+      text,
+      now(),
+    );
+  } else {
+    await run(
+      ctx.db,
+      'DELETE FROM ritual_entries WHERE ritual_id = ? AND user_id = ?',
+      row.id,
+      user.id,
+    );
+  }
+  await run(ctx.db, 'UPDATE rituals SET updated_at = ? WHERE id = ?', now(), row.id);
+  const entries = (await ritualEntriesFor(ctx.db, [row.id])).get(row.id) ?? [];
+  const ritual = serializeRitual(row, entries);
   publish(ctx, { t: 'ritual', ritual });
   return { ritual };
 });

@@ -30,16 +30,23 @@ keeps the cast visually coherent. Outfits store a complete validated appearance 
 These are intentionally documented rather than faked:
 
 - **No recorded soundtrack or sound effects.** The settings expose a "Soft sounds" preference, but no
-  ambient audio cues ship yet; adding them requires licensed or original recordings.
+  ambient audio cues ship yet; adding them requires licensed or original recordings. The preference
+  must be implemented or removed.
 - **One furniture language.** All rooms share the same procedural furniture vocabulary. There are no
   licensed designer models, high-poly plants, or per-room seasonal sets.
 - **Character animation is frame-based**, not skeletal 3D. It reads clearly at room scale but does not
   have cloth, hair physics or individually articulated fingers.
+- **No Blender source or VRM asset.** The authored-interior and original VRM 1.0 character pipeline is
+  not present. It requires a Blender/art-production session and was not attempted by writing a
+  placeholder skeleton and calling it art. The Canvas2D rig remains the honest character renderer.
+- **No 3D atelier preview.** The character editor still uses the 2D portrait/rig; the large 3D
+  preview depends on the VRM pipeline above.
 - **No photographic onboarding art.** The auth screen uses an architectural window drawn in CSS.
 - **PWA icon is SVG only.** Stores and some Android launchers prefer 192/512 px PNG maskable icons;
   those need to be exported from the original mark.
-- **Arabic copy is first-pass.** The dictionary is complete for the interface, but a native editor
-  should review tone and character-style names (fashion terms remain in English).
+- **Arabic and German copy are first-pass.** Both dictionaries are complete and parity-tested for
+  keys and placeholders, but a native editor should review tone and character-style names (fashion
+  terms remain in English).
 - **No ambient illustrations for empty states.** Empty states use the icon system and typography.
 
 ## Licensing

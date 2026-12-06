@@ -6,9 +6,9 @@ import { ensureSchema } from './db';
 import { maybeMaintain, runMaintenance } from './maintenance';
 import { router } from './routes';
 
-function assetHeaders(response: Response, pathname: string): Response {
+function assetHeaders(response: Response, pathname: string, secure: boolean): Response {
   const headers = new Headers(response.headers);
-  securityHeaders(headers);
+  securityHeaders(headers, secure);
   if (!headers.has('Cache-Control')) {
     headers.set(
       'Cache-Control',
@@ -45,13 +45,14 @@ export default {
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       const headers = new Headers({ 'Content-Type': 'text/plain; charset=utf-8' });
-      securityHeaders(headers);
+      securityHeaders(headers, url.protocol === 'https:');
       return new Response('Method not allowed', { status: 405, headers });
     }
 
     if (!env.ASSETS) {
       return withSecurityHeaders(
         new Response('BAYN assets are not configured.', { status: 503 }),
+        url.protocol === 'https:',
       );
     }
 
@@ -60,9 +61,9 @@ export default {
       const fallback = await env.ASSETS.fetch(
         new Request(new URL('/index.html', url).toString(), request),
       );
-      return assetHeaders(fallback, '/index.html');
+      return assetHeaders(fallback, '/index.html', url.protocol === 'https:');
     }
-    return assetHeaders(response, url.pathname);
+    return assetHeaders(response, url.pathname, url.protocol === 'https:');
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {

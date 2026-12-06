@@ -12,6 +12,8 @@ export interface MaintenanceResult {
   invitations: number;
   members: number;
   media: number;
+  activities: number;
+  reservations: number;
 }
 
 export async function runMaintenance(env: Env, at = Date.now()): Promise<MaintenanceResult> {
@@ -49,9 +51,31 @@ export async function runMaintenance(env: Env, at = Date.now()): Promise<Mainten
     ).changes;
   }
 
+  // Expired activities are logically invisible already; remove the rows so
+  // partner views cannot resurrect one through a stale read.
+  const activities = (
+    await run(
+      env.DB,
+      'DELETE FROM member_activity WHERE expires_at IS NOT NULL AND expires_at <= ?',
+      at,
+    )
+  ).changes;
+
+  // A Worker can die between reserving capacity and committing the upload.
+  // Reservations are short-lived, so any hold older than 30 minutes is leaked
+  // capacity and is safe to release.
+  const reservations = (
+    await run(
+      env.DB,
+      `UPDATE voice_usage SET reserved_bytes = 0, reserved_at = 0
+       WHERE reserved_bytes > 0 AND reserved_at > 0 AND reserved_at < ?`,
+      at - 30 * 60 * 1000,
+    )
+  ).changes;
+
   await run(env.DB, 'DELETE FROM auth_attempts WHERE reset_at < ?', at - 60 * 60 * 1000);
   const media = await pruneOrphanMedia(env, at);
-  return { sessions, events, invitations, members, media };
+  return { sessions, events, invitations, members, media, activities, reservations };
 }
 
 /**

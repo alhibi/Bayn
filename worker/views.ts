@@ -16,6 +16,7 @@ import type {
   MoodView,
   PresenceView,
   ReactionView,
+  RitualEntry,
   RitualView,
   SessionView,
   UserSettings,
@@ -25,7 +26,7 @@ import type {
 } from '../shared/types';
 import { DEFAULT_APPEARANCE, validateAppearance } from '../shared/appearance';
 import { DEFAULT_HOME_CONFIG, validateHomeConfig } from '../shared/world';
-import { all, one, parseJson } from './db';
+import { all, one, parseJson, placeholders } from './db';
 
 export const DEFAULT_SETTINGS: UserSettings = {
   notifications: { ambientBubbles: true, sounds: false },
@@ -60,14 +61,21 @@ export function toUserView(row: UserRow): UserView {
     id: row.id,
     email: row.email,
     displayName: row.display_name,
-    locale: row.locale === 'ar' ? 'ar' : 'en',
+    locale: row.locale === 'ar' ? 'ar' : row.locale === 'de' ? 'de' : 'en',
     settings: parseSettings(row.settings_json),
     createdAt: row.created_at,
   };
 }
 
 export async function userById(db: D1Database, id: string): Promise<UserRow | null> {
-  return one<UserRow>(db, 'SELECT * FROM users WHERE id = ?', id);
+  return one<UserRow>(
+    db,
+    `SELECT u.id, u.email, u.display_name, u.settings_json, u.created_at,
+            COALESCE(l.locale, u.locale) AS locale
+     FROM users u LEFT JOIN user_locales l ON l.user_id = u.id
+     WHERE u.id = ?`,
+    id,
+  );
 }
 
 export async function getHome(db: D1Database, homeId: string): Promise<HomeView | null> {
@@ -127,6 +135,7 @@ export async function getActivity(
   db: D1Database,
   homeId: string,
   userId: string,
+  at = Date.now(),
 ): Promise<ActivityView | null> {
   const row = await one<{
     activity_key: string;
@@ -134,20 +143,24 @@ export async function getActivity(
     minutes: number | null;
     visibility: Visibility;
     started_at: number;
+    expires_at: number | null;
   }>(
     db,
-    `SELECT activity_key, label, minutes, visibility, started_at
+    `SELECT activity_key, label, minutes, visibility, started_at, expires_at
      FROM member_activity WHERE home_id = ? AND user_id = ?`,
     homeId,
     userId,
   );
   if (!row) return null;
+  // Expiry is server time. A device clock cannot extend or resurrect a state.
+  if (row.expires_at !== null && row.expires_at <= at) return null;
   return {
     key: row.activity_key as ActivityKey,
     label: row.label,
     minutes: row.minutes,
     visibility: row.visibility,
     startedAt: row.started_at,
+    expiresAt: row.expires_at,
   };
 }
 
@@ -331,6 +344,7 @@ interface MessageRow {
 }
 
 interface VoiceRow {
+  message_id: string;
   id: string;
   duration_ms: number;
   peaks_json: string;
@@ -338,22 +352,11 @@ interface VoiceRow {
   size_bytes: number;
 }
 
-export async function serializeMessage(db: D1Database, row: MessageRow): Promise<MessageView> {
-  const reactions = new Map<string, ReactionView>();
-  for (const reaction of await all<{ emoji: string; user_id: string }>(
-    db,
-    'SELECT emoji, user_id FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC',
-    row.id,
-  )) {
-    const existing = reactions.get(reaction.emoji);
-    if (existing) existing.userIds.push(reaction.user_id);
-    else reactions.set(reaction.emoji, { emoji: reaction.emoji, userIds: [reaction.user_id] });
-  }
-  const voice = await one<VoiceRow>(
-    db,
-    'SELECT id, duration_ms, peaks_json, mime, size_bytes FROM voice_messages WHERE message_id = ?',
-    row.id,
-  );
+function serializeMessageRow(
+  row: MessageRow,
+  reactions: ReactionView[],
+  voice: VoiceRow | null,
+): MessageView {
   return {
     id: row.id,
     senderId: row.sender_id,
@@ -362,7 +365,7 @@ export async function serializeMessage(db: D1Database, row: MessageRow): Promise
     clientId: row.client_id,
     createdAt: row.created_at,
     deletedAt: row.deleted_at,
-    reactions: [...reactions.values()],
+    reactions,
     voice:
       voice && !row.deleted_at
         ? {
@@ -374,6 +377,54 @@ export async function serializeMessage(db: D1Database, row: MessageRow): Promise
           }
         : null,
   };
+}
+
+/**
+ * Hydrate a conversation page with a bounded query plan instead of one
+ * reaction and one voice query per message. Pages are capped at 60 rows, so a
+ * single IN (...) pair per 50-row chunk stays far below D1's bind limit.
+ */
+export async function hydrateMessages(
+  db: D1Database,
+  rows: MessageRow[],
+): Promise<MessageView[]> {
+  if (!rows.length) return [];
+  const reactions = new Map<string, ReactionView[]>();
+  const voices = new Map<string, VoiceRow>();
+  for (let index = 0; index < rows.length; index += 50) {
+    const ids = rows.slice(index, index + 50).map((row) => row.id);
+    const marks = placeholders(ids.length);
+    const [reactionRows, voiceRows] = await Promise.all([
+      all<{ message_id: string; emoji: string; user_id: string }>(
+        db,
+        `SELECT message_id, emoji, user_id FROM message_reactions
+         WHERE message_id IN (${marks}) ORDER BY created_at ASC`,
+        ...ids,
+      ),
+      all<VoiceRow>(
+        db,
+        `SELECT message_id, id, duration_ms, peaks_json, mime, size_bytes
+         FROM voice_messages WHERE message_id IN (${marks})`,
+        ...ids,
+      ),
+    ]);
+    for (const reaction of reactionRows) {
+      const list = reactions.get(reaction.message_id) ?? [];
+      const existing = list.find((entry) => entry.emoji === reaction.emoji);
+      if (existing) existing.userIds.push(reaction.user_id);
+      else list.push({ emoji: reaction.emoji, userIds: [reaction.user_id] });
+      reactions.set(reaction.message_id, list);
+    }
+    for (const voice of voiceRows) voices.set(voice.message_id, voice);
+  }
+  return rows.map((row) =>
+    serializeMessageRow(row, reactions.get(row.id) ?? [], voices.get(row.id) ?? null),
+  );
+}
+
+export async function serializeMessage(db: D1Database, row: MessageRow): Promise<MessageView> {
+  const [view] = await hydrateMessages(db, [row]);
+  return view;
 }
 
 export async function getMessage(db: D1Database, messageId: string): Promise<MessageView | null> {
@@ -447,22 +498,49 @@ export function serializeWish(row: {
   };
 }
 
-export function serializeRitual(row: {
-  id: string;
-  kind: string;
-  period_key: string;
-  prompt: string;
-  entries_json: string;
-  created_at: number;
-}): RitualView {
+export function serializeRitual(
+  row: {
+    id: string;
+    kind: string;
+    period_key: string;
+    prompt: string;
+    entries_json: string;
+    created_at: number;
+  },
+  entries?: RitualEntry[],
+): RitualView {
   return {
     id: row.id,
     kind: row.kind as RitualView['kind'],
     periodKey: row.period_key,
     prompt: row.prompt,
-    entries: parseJson(row.entries_json, []),
+    // `entries_json` is only a legacy uploaded value; normalized rows win.
+    entries: entries ?? parseJson<RitualEntry[]>(row.entries_json, []),
     createdAt: row.created_at,
   };
+}
+
+export async function ritualEntriesFor(
+  db: D1Database,
+  ritualIds: string[],
+): Promise<Map<string, RitualEntry[]>> {
+  const out = new Map<string, RitualEntry[]>();
+  if (!ritualIds.length) return out;
+  for (let index = 0; index < ritualIds.length; index += 50) {
+    const ids = ritualIds.slice(index, index + 50);
+    const rows = await all<{ ritual_id: string; user_id: string; text: string; at: number }>(
+      db,
+      `SELECT ritual_id, user_id, text, at FROM ritual_entries
+       WHERE ritual_id IN (${placeholders(ids.length)}) ORDER BY at ASC`,
+      ...ids,
+    );
+    for (const row of rows) {
+      const list = out.get(row.ritual_id) ?? [];
+      list.push({ userId: row.user_id, text: row.text, at: row.at });
+      out.set(row.ritual_id, list);
+    }
+  }
+  return out;
 }
 
 export function serializeDecor(row: {

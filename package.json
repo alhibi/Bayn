@@ -1,6 +1,6 @@
 {
   "name": "bayn",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "BAYN — Our Little World. A private, persistent shared home for two.",
   "type": "module",
@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
+    "test:integration": "tsx --test tests/integration/account-lifecycle.test.ts",
     "check": "npm run typecheck && npm run test:unit && npm run build:sites"
   },
   "dependencies": {

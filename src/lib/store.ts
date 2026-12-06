@@ -8,7 +8,9 @@ import type {
   GiftKind,
   GiftView,
   HomeConfig,
+  Locale,
   MemoryView,
+  MessagePage,
   MessageView,
   MoodKey,
   MoodView,
@@ -26,10 +28,53 @@ import type {
   WishStatus,
   WishView,
 } from '../../shared/types';
+import { findPath } from '../../shared/world';
 import { api, ApiRequestError, uploadVoice } from './api';
+import { outbox, type OutboxMessage } from './outbox';
 import { Realtime, type SocketStatus } from './socket';
 
 export type Panel = 'chat' | 'memories' | 'wardrobe' | 'settings' | 'customize' | 'more' | null;
+
+export type SyncCollection =
+  | 'messages'
+  | 'gifts'
+  | 'memories'
+  | 'wishes'
+  | 'rituals'
+  | 'decor'
+  | 'outfits';
+
+export type SyncStatus = 'idle' | 'loading' | 'fresh' | 'stale' | 'failed';
+
+export interface SyncEntry {
+  status: SyncStatus;
+  at: number | null;
+  error: string | null;
+}
+
+export type SyncState = Record<SyncCollection, SyncEntry>;
+
+const SYNC_COLLECTIONS: SyncCollection[] = [
+  'messages',
+  'gifts',
+  'memories',
+  'wishes',
+  'rituals',
+  'decor',
+  'outfits',
+];
+
+function idleSync(): SyncState {
+  return Object.fromEntries(
+    SYNC_COLLECTIONS.map((name) => [name, { status: 'idle', at: null, error: null }]),
+  ) as SyncState;
+}
+
+/** Compound, deterministic cursor: created_at and id, never the time alone. */
+function cursorFor(message: MessageView | undefined): string | null {
+  if (!message || message.id.startsWith('local:')) return null;
+  return `${message.createdAt}_${message.id}`;
+}
 
 export type UiMessage = MessageView & {
   pending?: 'sending' | 'failed';
@@ -71,6 +116,8 @@ export interface AppState {
   socket: SocketStatus;
   online: boolean;
   hydrated: boolean;
+  sync: SyncState;
+  messageCursor: string | null;
   unread: number;
   typingAt: number | null;
   partnerReadAt: number | null;
@@ -86,7 +133,10 @@ export interface AppState {
   error: string | null;
   refreshing: boolean;
   lastSyncedAt: number | null;
+  /** Last room the signed-in body physically reached. */
   sceneRoom: RoomId;
+  /** Last room the other body physically reached. */
+  partnerSceneRoom: RoomId | null;
 }
 
 const initialState: AppState = {
@@ -104,6 +154,8 @@ const initialState: AppState = {
   socket: 'closed',
   online: typeof navigator === 'undefined' ? true : navigator.onLine,
   hydrated: false,
+  sync: idleSync(),
+  messageCursor: null,
   unread: 0,
   typingAt: null,
   partnerReadAt: null,
@@ -120,6 +172,7 @@ const initialState: AppState = {
   refreshing: false,
   lastSyncedAt: null,
   sceneRoom: 'living',
+  partnerSceneRoom: null,
 };
 
 function joinTokenFromLocation(): string | null {
@@ -144,7 +197,9 @@ function mergeMessages(existing: UiMessage[], incoming: UiMessage[]): UiMessage[
   for (const message of incoming) {
     const local = message.clientId ? byClient.get(message.clientId) : undefined;
     if (local && local.id !== message.id) byId.delete(local.id);
-    byId.set(message.id, { ...(local ?? {}), ...message, pending: undefined, localUrl: local?.localUrl });
+    // A server message is authoritative: an acknowledged voice note must use
+    // the authenticated attachment route, never the optimistic blob URL.
+    byId.set(message.id, { ...(local ?? {}), ...message, pending: undefined, localUrl: undefined });
   }
   return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
@@ -156,6 +211,17 @@ class Store {
   private bubbleTimers = new Map<string, number>();
   private toastTimer: number | null = null;
   private typingTimer: number | null = null;
+  private hydratePromise: Promise<void> | null = null;
+  private hydrateGeneration = 0;
+  /** Bumped only when the account scope changes, not on every refresh. */
+  private sessionGeneration = 0;
+  /** Orders session responses without invalidating in-flight message sends. */
+  private sessionRequest = 0;
+  private reconcilePromise: Promise<void> | null = null;
+  private outboxUser: string | null = null;
+  private flushPromise: Promise<void> | null = null;
+  private moveCommand = 0;
+  private activityTimer: number | null = null;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -219,11 +285,35 @@ class Store {
     if (this.state.sceneRoom !== room) this.set({ sceneRoom: room });
   }
 
+  setPartnerRoom(room: RoomId): void {
+    if (this.state.partnerSceneRoom !== room) this.set({ partnerSceneRoom: room });
+  }
+
+  /** Expire self-declared activities on the client clock as well. */
+  private startActivityClock(): void {
+    if (this.activityTimer !== null || typeof window === 'undefined') return;
+    this.activityTimer = window.setInterval(() => {
+      const session = this.state.session;
+      if (!session?.home) return;
+      const now = Date.now();
+      const trim = (member: MemberView): MemberView =>
+        member.activity?.expiresAt && member.activity.expiresAt <= now
+          ? { ...member, activity: null }
+          : member;
+      const me = trim(session.me);
+      const partner = session.partner ? trim(session.partner) : null;
+      if (me !== session.me || partner !== session.partner) {
+        this.set({ session: { ...session, me, partner } });
+      }
+    }, 15_000);
+  }
+
   /* ---------------------------------------------------------------- */
   /* Boot + auth                                                       */
   /* ---------------------------------------------------------------- */
 
   async init(): Promise<void> {
+    this.startActivityClock();
     const joinToken = joinTokenFromLocation();
     this.set({ joinToken });
     if (joinToken) {
@@ -256,24 +346,31 @@ class Store {
     }
   }
 
-  private applySession(session: SessionView): void {
+  private applySession(session: SessionView, opts: { hydrate?: boolean } = {}): void {
     this.set({
       session,
       boot: 'ready',
       unread: session.unread,
       sceneRoom: session.me.state.room,
-      lastSyncedAt: Date.now(),
+      partnerSceneRoom: session.partner?.state.room ?? null,
     });
     if (session.home) {
       this.ensureRealtime();
-      void this.hydrate();
+      if (opts.hydrate !== false) void this.hydrate();
+      void this.restoreOutbox();
     }
   }
 
-  async refreshSession(): Promise<SessionView | null> {
+  /**
+   * A session refresh is generation-guarded: a slow response from an older
+   * request can never overwrite a newer account or home state.
+   */
+  async refreshSession(opts: { hydrate?: boolean } = {}): Promise<SessionView | null> {
+    const request = ++this.sessionRequest;
     try {
       const session = await api<SessionView>('/api/me');
-      this.applySession(session);
+      if (request !== this.sessionRequest) return null;
+      this.applySession(session, opts);
       return session;
     } catch (error) {
       if (error instanceof ApiRequestError && error.status === 401) {
@@ -283,39 +380,221 @@ class Store {
     }
   }
 
-  async hydrate(): Promise<void> {
-    this.set({ refreshing: true });
-    const results = await Promise.allSettled([
-      api<{ messages: MessageView[]; hasMore: boolean }>('/api/messages?limit=40'),
-      api<{ gifts: GiftView[] }>('/api/gifts'),
-      api<{ memories: MemoryView[] }>('/api/memories'),
-      api<{ wishes: WishView[] }>('/api/wishlist'),
-      api<{ rituals: RitualView[] }>('/api/rituals'),
-      api<{ decor: DecorView[] }>('/api/decor'),
-      api<{ outfits: OutfitView[] }>('/api/outfits'),
-    ]);
-    const [messages, gifts, memories, wishes, rituals, decor, outfits] = results;
-    const patch: Partial<AppState> = { hydrated: true, refreshing: false, lastSyncedAt: Date.now() };
-    if (messages.status === 'fulfilled') {
-      patch.messages = mergeMessages(this.state.messages, messages.value.messages);
-      patch.hasMore = messages.value.hasMore;
+  private async fetchCollection(name: SyncCollection): Promise<Partial<AppState>> {
+    switch (name) {
+      case 'messages': {
+        const page = await api<MessagePage>('/api/messages?limit=40');
+        const incoming = page.messages;
+        this.releaseAcknowledgedVoiceUrls(incoming);
+        const merged = mergeMessages(this.state.messages, incoming);
+        return {
+          messages: merged,
+          hasMore: page.hasMore,
+          // Keep the cursor on the oldest message actually held, so a
+          // reconnect that reloads page one cannot forget older pages.
+          messageCursor: page.hasMore
+            ? (page.nextCursor ?? cursorFor(merged[0]) ?? cursorFor(incoming[0]))
+            : null,
+        };
+      }
+      case 'gifts':
+        return { gifts: (await api<{ gifts: GiftView[] }>('/api/gifts')).gifts };
+      case 'memories':
+        return { memories: (await api<{ memories: MemoryView[] }>('/api/memories')).memories };
+      case 'wishes':
+        return { wishes: (await api<{ wishes: WishView[] }>('/api/wishlist')).wishes };
+      case 'rituals':
+        return { rituals: (await api<{ rituals: RitualView[] }>('/api/rituals')).rituals };
+      case 'decor':
+        return { decor: (await api<{ decor: DecorView[] }>('/api/decor')).decor };
+      case 'outfits':
+        return { outfits: (await api<{ outfits: OutfitView[] }>('/api/outfits')).outfits };
+      default:
+        return {};
     }
-    if (gifts.status === 'fulfilled') patch.gifts = gifts.value.gifts;
-    if (memories.status === 'fulfilled') patch.memories = memories.value.memories;
-    if (wishes.status === 'fulfilled') patch.wishes = wishes.value.wishes;
-    if (rituals.status === 'fulfilled') patch.rituals = rituals.value.rituals;
-    if (decor.status === 'fulfilled') patch.decor = decor.value.decor;
-    if (outfits.status === 'fulfilled') patch.outfits = outfits.value.outfits;
-    this.set(patch);
   }
 
-  /** Reconcile authoritative state after a reconnect. */
-  async reconcile(): Promise<void> {
-    if (!this.state.session?.home) return;
-    this.set({ refreshing: true });
-    await this.refreshSession();
-    await this.hydrate();
-    this.set({ refreshing: false });
+  private async loadCollections(names: SyncCollection[]): Promise<void> {
+    const session = this.state.session;
+    if (!session?.home || !names.length) return;
+    const generation = this.hydrateGeneration;
+    const sync: SyncState = { ...this.state.sync };
+    for (const name of names) {
+      sync[name] = { status: 'loading', at: sync[name].at, error: null };
+    }
+    this.set({ sync, refreshing: true });
+    const results = await Promise.allSettled(names.map((name) => this.fetchCollection(name)));
+    if (generation !== this.hydrateGeneration) return;
+    const patch: Partial<AppState> = {};
+    let failed = 0;
+    names.forEach((name, index) => {
+      const result = results[index];
+      const entry = { ...sync[name] };
+      if (result.status === 'fulfilled') {
+        Object.assign(patch, result.value);
+        entry.status = 'fresh';
+        entry.at = Date.now();
+        entry.error = null;
+      } else {
+        entry.status = 'failed';
+        entry.error = errorMessage(result.reason);
+        failed += 1;
+      }
+      sync[name] = entry;
+    });
+    // A global sync timestamp is only honest when every collection is fresh.
+    const allFresh = SYNC_COLLECTIONS.every((name) => sync[name].status === 'fresh');
+    this.set({
+      ...patch,
+      sync,
+      hydrated: true,
+      refreshing: false,
+      lastSyncedAt: failed === 0 && allFresh ? Date.now() : this.state.lastSyncedAt,
+    });
+  }
+
+  hydrate(): Promise<void> {
+    if (this.hydratePromise) return this.hydratePromise;
+    this.hydratePromise = this.loadCollections(SYNC_COLLECTIONS).finally(() => {
+      this.hydratePromise = null;
+    });
+    return this.hydratePromise;
+  }
+
+  /** Retry only collections that failed (or that never loaded). */
+  async retryHydration(): Promise<void> {
+    if (this.hydratePromise) await this.hydratePromise;
+    const failed = SYNC_COLLECTIONS.filter((name) => this.state.sync[name].status === 'failed');
+    const stale = failed.length
+      ? failed
+      : SYNC_COLLECTIONS.filter((name) => this.state.sync[name].status !== 'fresh');
+    await this.loadCollections(stale);
+  }
+
+  /** Reconcile authoritative state after a reconnect, exactly once. */
+  reconcile(): Promise<void> {
+    if (this.reconcilePromise) return this.reconcilePromise;
+    if (!this.state.session?.home) return Promise.resolve();
+    this.reconcilePromise = (async () => {
+      this.set({ refreshing: true });
+      // The reconciler owns hydration; the session refresh must not start a
+      // second, parallel hydrate as a side effect.
+      await this.refreshSession({ hydrate: false });
+      if (this.state.session?.home) {
+        await this.hydrate();
+        await this.flushOutbox();
+      }
+      this.set({ refreshing: false });
+    })().finally(() => {
+      this.reconcilePromise = null;
+    });
+    return this.reconcilePromise;
+  }
+
+  /** Revoke optimistic blob URLs for messages the server has acknowledged. */
+  private releaseAcknowledgedVoiceUrls(incoming: MessageView[]): void {
+    const clientIds = new Set<string>();
+    for (const message of incoming) if (message.clientId) clientIds.add(message.clientId);
+    if (!clientIds.size) return;
+    for (const message of this.state.messages) {
+      if (message.localUrl && message.clientId && clientIds.has(message.clientId)) {
+        URL.revokeObjectURL(message.localUrl);
+      }
+    }
+  }
+
+  private revokeAllLocalUrls(): void {
+    for (const message of this.state.messages) {
+      if (message.localUrl) URL.revokeObjectURL(message.localUrl);
+    }
+  }
+
+  /** Called when the app unmounts so no blob survives the session. */
+  releaseMedia(): void {
+    this.revokeAllLocalUrls();
+  }
+
+  /** Restore this account's durable queue after a reload, never another's. */
+  private async restoreOutbox(): Promise<void> {
+    const session = this.state.session;
+    if (!session?.home) return;
+    const key = `${session.home.id}:${session.me.id}`;
+    if (this.outboxUser === key) return;
+    this.outboxUser = key;
+    const generation = this.sessionGeneration;
+    const rows = await outbox.list(session.home.id, session.me.id);
+    if (generation !== this.sessionGeneration || !rows.length) return;
+    const known = new Set(this.state.messages.map((message) => message.clientId));
+    const locals: UiMessage[] = rows
+      .filter((row) => !known.has(row.clientId))
+      .map((row) => ({
+        id: `local:${row.clientId}`,
+        senderId: row.userId,
+        kind: 'text',
+        body: row.body,
+        clientId: row.clientId,
+        createdAt: row.createdAt,
+        deletedAt: null,
+        reactions: [],
+        voice: null,
+        pending: 'failed',
+      }));
+    if (locals.length) {
+      this.set({
+        messages: [...this.state.messages, ...locals].sort((a, b) => a.createdAt - b.createdAt),
+      });
+    }
+    void this.flushOutbox();
+  }
+
+  /** Send queued text messages once, in order, with idempotent client ids. */
+  flushOutbox(): Promise<void> {
+    if (this.flushPromise) return this.flushPromise;
+    const session = this.state.session;
+    const home = session?.home;
+    if (!session || !home) return Promise.resolve();
+    this.flushPromise = (async () => {
+      const generation = this.sessionGeneration;
+      const rows = await outbox.list(home.id, session.me.id);
+      for (const row of rows) {
+        if (generation !== this.sessionGeneration) break;
+        if (row.state === 'failed') continue;
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        await outbox.patch(row.clientId, {
+          state: 'sending',
+          attempts: row.attempts + 1,
+          lastAttemptAt: Date.now(),
+        });
+        this.markPending(row.clientId, 'sending');
+        try {
+          const { message } = await api<{ message: MessageView }>('/api/messages', {
+            method: 'POST',
+            body: { clientId: row.clientId, body: row.body },
+          });
+          if (generation !== this.sessionGeneration) break;
+          this.replaceLocal(row.clientId, message);
+          await outbox.remove(row.clientId);
+        } catch (error) {
+          if (generation !== this.sessionGeneration) break;
+          if (error instanceof ApiRequestError && error.offline) {
+            await outbox.patch(row.clientId, { state: 'queued', error: 'offline' });
+            this.markPending(row.clientId, 'failed');
+            break;
+          }
+          await outbox.patch(row.clientId, { state: 'failed', error: errorMessage(error) });
+          this.markPending(row.clientId, 'failed');
+          this.toast(errorMessage(error));
+          // A permanent client error should not block later messages.
+          if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500) {
+            continue;
+          }
+          break;
+        }
+      }
+    })().finally(() => {
+      this.flushPromise = null;
+    });
+    return this.flushPromise;
   }
 
   async signIn(email: string, password: string): Promise<void> {
@@ -346,8 +625,18 @@ class Store {
   private signOutLocal(): void {
     this.realtime?.close();
     this.realtime = null;
+    // Invalidate in-flight hydration, movement and outbox work, then release
+    // every local media URL so nothing survives the account boundary.
+    this.hydrateGeneration += 1;
+    this.sessionGeneration += 1;
+    this.sessionRequest += 1;
+    this.moveCommand += 1;
+    this.revokeAllLocalUrls();
+    this.outboxUser = null;
     this.set({
       ...initialState,
+      sync: idleSync(),
+      messageCursor: null,
       boot: 'signedOut',
       online: this.state.online,
       joinToken: this.state.joinToken,
@@ -389,7 +678,7 @@ class Store {
 
   async updateProfile(patch: {
     displayName?: string;
-    locale?: 'en' | 'ar';
+    locale?: Locale;
     settings?: Partial<UserSettings>;
   }): Promise<void> {
     const session = await api<SessionView>('/api/me', { method: 'PATCH', body: patch });
@@ -438,6 +727,14 @@ class Store {
   async moveTo(nav: string, pose: PoseKey): Promise<void> {
     const session = this.state.session;
     if (!session?.home) return;
+    // Refuse an impossible destination before it can move the camera or
+    // persuade the other person that someone is on their way.
+    const route = findPath(session.me.state.nav, nav);
+    if (!route.reachable) {
+      this.toast('home.noRoute');
+      return;
+    }
+    const command = ++this.moveCommand;
     const previous = session.me.state;
     this.updateMember(session.me.id, (member) => ({
       ...member,
@@ -448,9 +745,12 @@ class Store {
         method: 'POST',
         body: { nav, pose },
       });
+      // A newer movement has superseded this one: never let an old ack move her.
+      if (command !== this.moveCommand) return;
       this.updateMember(session.me.id, (member) => ({ ...member, state }));
       this.set({ sceneRoom: state.room });
     } catch (error) {
+      if (command !== this.moveCommand) return;
       this.updateMember(session.me.id, (member) => ({ ...member, state: previous }));
       this.toast(errorMessage(error));
     }
@@ -479,8 +779,17 @@ class Store {
   ): Promise<void> {
     const session = this.state.session;
     if (!session?.home) return;
+    const startedAt = Date.now();
     const optimistic: ActivityView | null = key
-      ? { key, label, minutes, visibility, startedAt: Date.now() }
+      ? {
+          key,
+          label,
+          minutes,
+          visibility,
+          startedAt,
+          // Mirrors the server rule; the server timestamp wins on ack.
+          expiresAt: minutes ? startedAt + minutes * 60_000 : null,
+        }
       : null;
     this.updateMember(session.me.id, (member) => ({ ...member, activity: optimistic }));
     try {
@@ -539,6 +848,29 @@ class Store {
         const theirs = event.presence.find((p) => p.userId === this.state.session?.partner?.id);
         if (mine) this.updateMember(mine.userId, (member) => ({ ...member, presence: mine }));
         if (theirs) this.updateMember(theirs.userId, (member) => ({ ...member, presence: theirs }));
+        break;
+      }
+      case 'presence:sync': {
+        const session = this.state.session;
+        if (!session) break;
+        const mine = event.members.find((member) => member.userId === session.me.id);
+        if (mine) {
+          this.updateMember(mine.userId, (member) => ({ ...member, presence: mine }));
+        }
+        if (session.partner) {
+          const partnerId = session.partner.id;
+          const theirs = event.members.find((member) => member.userId === partnerId);
+          this.updateMember(partnerId, (member) => ({
+            ...member,
+            // Absence from a complete snapshot is authoritative: offline now,
+            // with an honest last-seen, never a stale "online".
+            presence: theirs ?? {
+              status: 'offline',
+              lastSeenAt: Date.now(),
+              lastActiveAt: member.presence.lastActiveAt,
+            },
+          }));
+        }
         break;
       }
       case 'presence': {
@@ -653,6 +985,11 @@ class Store {
 
   private receiveMessage(message: MessageView): void {
     const mine = message.senderId === this.state.session?.me.id;
+    const local = this.state.messages.find(
+      (existing) => message.clientId && existing.clientId === message.clientId,
+    );
+    // The server echo is authoritative; release the optimistic blob now.
+    if (local?.localUrl) URL.revokeObjectURL(local.localUrl);
     const merged = [
       ...this.state.messages.filter(
         (existing) => existing.clientId !== message.clientId || existing.id === message.id,
@@ -698,30 +1035,57 @@ class Store {
     const body = text.trim();
     if (!body) return;
     const clientId = crypto.randomUUID();
+    const createdAt = Date.now();
+    const record: OutboxMessage = {
+      clientId,
+      homeId: session.home.id,
+      userId: session.me.id,
+      body,
+      createdAt,
+      state: 'queued',
+      attempts: 0,
+      lastAttemptAt: null,
+      error: null,
+    };
+    // Persist before the network attempt: if the thread dies here, the text
+    // and its idempotency key still survive a reload.
+    const persisted = await outbox.put(record);
     const local: UiMessage = {
       id: `local:${clientId}`,
       senderId: session.me.id,
       kind: 'text',
       body,
       clientId,
-      createdAt: Date.now(),
+      createdAt,
       deletedAt: null,
       reactions: [],
       voice: null,
       pending: 'sending',
     };
     this.set({ messages: [...this.state.messages, local] });
+    const generation = this.sessionGeneration;
     try {
       const { message } = await api<{ message: MessageView }>('/api/messages', {
         method: 'POST',
         body: { clientId, body },
       });
+      if (generation !== this.sessionGeneration) return;
       this.replaceLocal(clientId, message);
+      await outbox.remove(clientId);
     } catch (error) {
+      if (generation !== this.sessionGeneration) return;
       this.markPending(clientId, 'failed');
       if (error instanceof ApiRequestError && error.offline) {
-        this.toast('chat:savedOffline');
+        await outbox.patch(clientId, {
+          state: 'queued',
+          attempts: 1,
+          lastAttemptAt: Date.now(),
+          error: 'offline',
+        });
+        // Only claim a durable save when IndexedDB actually accepted it.
+        this.toast(persisted ? 'chat:queued' : 'chat:notSent');
       } else {
+        await outbox.patch(clientId, { state: 'failed', error: errorMessage(error) });
         this.toast(errorMessage(error));
       }
     }
@@ -733,11 +1097,29 @@ class Store {
     this.markPending(clientId, 'sending');
     try {
       if (failed.kind === 'text' && failed.body) {
+        const session = this.state.session;
+        if (session?.home) {
+          // A retry is also a durability point: restore the row if an older
+          // build failed before writing it.
+          await outbox.put({
+            clientId,
+            homeId: session.home.id,
+            userId: session.me.id,
+            body: failed.body,
+            createdAt: failed.createdAt,
+            state: 'queued',
+            attempts: 1,
+            lastAttemptAt: null,
+            error: null,
+          });
+        }
+        await outbox.patch(clientId, { state: 'sending', lastAttemptAt: Date.now() });
         const { message } = await api<{ message: MessageView }>('/api/messages', {
           method: 'POST',
           body: { clientId, body: failed.body },
         });
         this.replaceLocal(clientId, message);
+        await outbox.remove(clientId);
       } else if (failed.kind === 'voice' && failed.voice && failed.localUrl) {
         const blob = await (await fetch(failed.localUrl)).blob();
         const message = await uploadVoice(
@@ -752,7 +1134,19 @@ class Store {
       }
     } catch (error) {
       this.markPending(clientId, 'failed');
-      this.toast(errorMessage(error));
+      if (
+        failed.kind === 'text' &&
+        error instanceof ApiRequestError &&
+        error.offline
+      ) {
+        await outbox.patch(clientId, { state: 'queued', error: 'offline' });
+        this.toast('chat:queued');
+      } else {
+        if (failed.kind === 'text') {
+          await outbox.patch(clientId, { state: 'failed', error: errorMessage(error) });
+        }
+        this.toast(errorMessage(error));
+      }
     }
   }
 
@@ -765,16 +1159,16 @@ class Store {
   }
 
   private replaceLocal(clientId: string, message: MessageView): void {
-    const local = this.state.messages.find((m) => m.clientId === clientId && m.id.startsWith('local:'));
-    const merged = this.state.messages
-      .filter((m) => !(m.clientId === clientId))
-      .concat({ ...message, localUrl: local?.localUrl });
-    this.set({ messages: mergeMessages(merged, [{ ...message }]) });
+    const local = this.state.messages.find((m) => m.clientId === clientId);
+    if (local?.localUrl) URL.revokeObjectURL(local.localUrl);
+    const merged = this.state.messages.filter((m) => m.clientId !== clientId).concat(message);
+    this.set({ messages: mergeMessages(merged, [message]) });
   }
 
   async sendVoice(blob: Blob, durationMs: number, peaks: number[]): Promise<void> {
     const session = this.state.session;
     if (!session?.home) return;
+    const generation = this.sessionGeneration;
     const clientId = crypto.randomUUID();
     const localUrl = URL.createObjectURL(blob);
     const local: UiMessage = {
@@ -799,8 +1193,16 @@ class Store {
     this.set({ messages: [...this.state.messages, local] });
     try {
       const message = await uploadVoice(blob, durationMs, peaks, clientId);
+      if (generation !== this.sessionGeneration) return;
       this.replaceLocal(clientId, message);
     } catch (error) {
+      if (generation !== this.sessionGeneration) return;
+      // The realtime echo can beat a failed upload response. If the server
+      // already has the note, never paint it as failed.
+      const acknowledged = this.state.messages.some(
+        (message) => message.clientId === clientId && !message.id.startsWith('local:'),
+      );
+      if (acknowledged) return;
       this.markPending(clientId, 'failed');
       this.toast(errorMessage(error));
     }
@@ -823,6 +1225,8 @@ class Store {
   }
 
   async deleteMessage(messageId: string): Promise<void> {
+    const target = this.state.messages.find((message) => message.id === messageId);
+    if (target?.localUrl) URL.revokeObjectURL(target.localUrl);
     if (messageId.startsWith('local:')) {
       this.set({ messages: this.state.messages.filter((m) => m.id !== messageId) });
       return;
@@ -846,22 +1250,33 @@ class Store {
     try {
       await api('/api/messages/read', { method: 'POST', body: { at } });
     } catch {
-      /* read state is non-critical */
+      // Do not claim a read that the server did not accept: restore the
+      // authoritative unread count without reloading the whole home.
+      await this.refreshSession({ hydrate: false });
     }
   }
 
   async loadOlder(): Promise<void> {
     if (!this.state.session?.home || this.state.loadingOlder || !this.state.hasMore) return;
     const earliest = this.state.messages.find((m) => !m.id.startsWith('local:'));
-    if (!earliest) return;
+    const cursor = this.state.messageCursor;
+    const query = cursor
+      ? `cursor=${encodeURIComponent(cursor)}`
+      : earliest
+        ? `before=${earliest.createdAt}`
+        : null;
+    if (!query) return;
     this.set({ loadingOlder: true });
     try {
-      const result = await api<{ messages: MessageView[]; hasMore: boolean }>(
-        `/api/messages?limit=40&before=${earliest.createdAt}`,
-      );
+      const result = await api<MessagePage>(`/api/messages?limit=40&${query}`);
+      this.releaseAcknowledgedVoiceUrls(result.messages);
+      const merged = mergeMessages(this.state.messages, result.messages);
       this.set({
-        messages: mergeMessages(this.state.messages, result.messages),
+        messages: merged,
         hasMore: result.hasMore,
+        messageCursor: result.hasMore
+          ? (result.nextCursor ?? cursorFor(merged[0]) ?? cursorFor(result.messages[0]))
+          : null,
         loadingOlder: false,
       });
     } catch {
@@ -981,13 +1396,21 @@ class Store {
   async openGift(id: string): Promise<void> {
     const gift = this.state.gifts.find((g) => g.id === id);
     if (!gift) return;
+    const previousOpenedAt = gift.openedAt;
     this.set({
       gifts: this.state.gifts.map((g) => (g.id === id ? { ...g, openedAt: Date.now() } : g)),
     });
     try {
       await api(`/api/gifts/${id}/open`, { method: 'POST', body: {} });
     } catch (error) {
+      // Roll back the optimistic open, then reconcile with the authority.
+      this.set({
+        gifts: this.state.gifts.map((g) =>
+          g.id === id ? { ...g, openedAt: previousOpenedAt } : g,
+        ),
+      });
       this.toast(errorMessage(error));
+      await this.loadCollections(['gifts']);
     }
   }
 
@@ -996,10 +1419,17 @@ class Store {
   /* ---------------------------------------------------------------- */
 
   async leaveHome(): Promise<void> {
+    const previous = this.state.session;
     const session = await api<SessionView>('/api/home/leave', {
       method: 'POST',
       body: { confirm: 'LEAVE' },
     });
+    this.hydrateGeneration += 1;
+    this.sessionGeneration += 1;
+    this.sessionRequest += 1;
+    this.revokeAllLocalUrls();
+    if (previous) await outbox.clearUser(previous.me.id);
+    this.outboxUser = null;
     this.realtime?.close();
     this.realtime = null;
     this.set({
@@ -1013,13 +1443,18 @@ class Store {
       decor: [],
       outfits: [],
       hydrated: false,
+      sync: idleSync(),
+      messageCursor: null,
       invite: null,
       sceneRoom: 'living',
+      partnerSceneRoom: null,
     });
   }
 
   async deleteAccount(password: string): Promise<void> {
+    const userId = this.state.session?.me.id;
     await api('/api/account', { method: 'DELETE', body: { confirm: 'DELETE', password } });
+    if (userId) await outbox.clearUser(userId);
     this.signOutLocal();
   }
 

@@ -923,3 +923,51 @@ export function buildFurniture(object: WorldObject, m: Materials): THREE.Group {
     }
   }
 }
+
+/**
+ * Apply a palette change to the shared materials in place.
+ *
+ * Every config knob maps to a colour or a cached texture, so a new sofa
+ * fabric or wall tone must never dispose the room, reset the actors or
+ * interrupt a walk. Textures are cached per variant and stay bounded.
+ */
+export function updateMaterials(materials: Materials, config: HomeConfig): void {
+  const fabric = FABRIC_COLORS[config.sofaFabric] ?? FABRIC_COLORS.oat;
+  const wall = WALL_COLORS[config.wallTone] ?? WALL_COLORS.chalk;
+  const plant = PLANT_COLORS[config.plants] ?? PLANT_COLORS.green;
+  const rug = RUG_COLORS[config.rug] ?? RUG_COLORS.sand;
+  const bedding = BEDDING_COLORS[config.bedding] ?? BEDDING_COLORS.linen;
+  const deck = BALCONY_COLORS[config.balcony] ?? BALCONY_COLORS.teak;
+  const art = ART_COLORS[config.art] ?? ART_COLORS.terracotta;
+
+  materials.fabric.color.set(fabric);
+  materials.fabricDark.color.set(fabric).multiplyScalar(0.82);
+  materials.plaster.color.set(wall);
+  materials.bedding.color.set(bedding);
+  materials.deckFloor.color.set(deck);
+  materials.terracotta.color.set(plant.pot);
+  materials.leaf.color.set(plant.leaf);
+  materials.leafDark.color.set(plant.dark);
+
+  const rugMap = textureOnce(`rug-${config.rug}`, () =>
+    rugTexture(rug.border, rug.field, rug.accent),
+  );
+  if (materials.rug.map !== rugMap) {
+    materials.rug.map = rugMap;
+    materials.rug.needsUpdate = true;
+  }
+  const artMap = textureOnce(`art-${config.art}`, () => artTexture(art));
+  if (materials.art.map !== artMap) {
+    materials.art.map = artMap;
+    materials.art.needsUpdate = true;
+  }
+  const shadeMap = textureOnce(`shade-${config.lamp}`, () =>
+    lampShadeTexture(config.lamp === 'cool' ? '#e3e6e8' : '#f2e2c6'),
+  );
+  if (materials.lampGlow.map !== shadeMap) {
+    materials.lampGlow.map = shadeMap;
+    materials.lampGlow.needsUpdate = true;
+  }
+  materials.lampGlow.color.set(config.lamp === 'cool' ? '#e8eef2' : '#ffe7be');
+  materials.lampGlow.emissive.set(config.lamp === 'cool' ? '#cfe0ef' : '#ffbe72');
+}

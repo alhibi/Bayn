@@ -755,7 +755,14 @@ router.add('POST', '/api/activity', (ctx) => {
     visibility,
     startedAt,
   );
-  const view = { key, label, minutes, visibility, startedAt };
+  const view = {
+    key,
+    label,
+    minutes,
+    visibility,
+    startedAt,
+    expiresAt: minutes ? startedAt + minutes * 60_000 : null,
+  };
   hub.broadcast(membership.homeId, { t: 'activity', userId: user.id, activity: view });
   return { activity: view };
 });

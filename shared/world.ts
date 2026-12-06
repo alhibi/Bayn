@@ -210,9 +210,28 @@ export function isWalkable(a: string, b: string): boolean {
   return (ADJ[a] ?? []).includes(b);
 }
 
+export type PathFailureReason = 'unreachable' | 'invalid-node' | 'blocked';
+
+/**
+ * Pathfinding must never conflate "already there" with "no route".
+ * `reachable: false` means the caller may not move the actor at all.
+ */
+export type PathResult =
+  | { reachable: true; path: string[]; cost: number }
+  | { reachable: false; reason: PathFailureReason };
+
+export interface PathOptions {
+  /** nav nodes temporarily closed to traffic (e.g. a door mid-cycle) */
+  blocked?: Iterable<string>;
+}
+
 /** A* over the hand-authored navigation graph. */
-export function findPath(from: string, to: string): string[] {
-  if (from === to) return [from];
+export function findPath(from: string, to: string, options: PathOptions = {}): PathResult {
+  if (!NAV_BY_ID[from] || !NAV_BY_ID[to]) return { reachable: false, reason: 'invalid-node' };
+  const blocked = new Set(options.blocked ?? []);
+  if (blocked.has(from) || blocked.has(to)) return { reachable: false, reason: 'blocked' };
+  if (from === to) return { reachable: true, path: [from], cost: 0 };
+
   const open = new Set([from]);
   const cameFrom: Record<string, string> = {};
   const g: Record<string, number> = { [from]: 0 };
@@ -241,10 +260,11 @@ export function findPath(from: string, to: string): string[] {
         cur = cameFrom[cur];
         path.unshift(cur);
       }
-      return path;
+      return { reachable: true, path, cost: g[to] ?? 0 };
     }
     open.delete(best);
     for (const next of ADJ[best] ?? []) {
+      if (blocked.has(next)) continue;
       const node = NAV_BY_ID[best];
       const nNext = NAV_BY_ID[next];
       if (!node || !nNext) continue;
@@ -257,7 +277,7 @@ export function findPath(from: string, to: string): string[] {
       }
     }
   }
-  return [from];
+  return { reachable: false, reason: 'unreachable' };
 }
 
 export function pathLength(path: string[]): number {
@@ -599,9 +619,15 @@ export interface Doorway {
   /** hotspot position in each room */
   a: { x: number; z: number };
   b: { x: number; z: number };
+  /** portal node on each side of the threshold */
   navFrom: string;
   navTo: string;
   label: string;
+  /** which jamb carries the hinge, and which room the leaf swings into */
+  hinge: 1 | -1;
+  opensInto: RoomId;
+  /** true for the glazed sliding door to the balcony */
+  sliding?: boolean;
 }
 
 export const DOORWAYS: Doorway[] = [
@@ -614,6 +640,8 @@ export const DOORWAYS: Doorway[] = [
     navFrom: 'l.doorBedroom',
     navTo: 'b.door',
     label: 'Bedroom',
+    hinge: 1,
+    opensInto: 'bedroom',
   },
   {
     id: 'door.kitchen',
@@ -624,6 +652,8 @@ export const DOORWAYS: Doorway[] = [
     navFrom: 'l.doorKitchen',
     navTo: 'k.door',
     label: 'Kitchen',
+    hinge: -1,
+    opensInto: 'kitchen',
   },
   {
     id: 'door.balcony',
@@ -634,8 +664,19 @@ export const DOORWAYS: Doorway[] = [
     navFrom: 'l.doorBalcony',
     navTo: 'o.door',
     label: 'Balcony',
+    hinge: 1,
+    opensInto: 'balcony',
+    sliding: true,
   },
 ];
+
+export function doorwayBetween(from: RoomId, to: RoomId): Doorway | null {
+  return DOORWAYS.find((door) => door.from === from && door.to === to) ?? null;
+}
+
+export function doorwaysOf(room: RoomId): Doorway[] {
+  return DOORWAYS.filter((door) => door.from === room || door.to === room);
+}
 
 /* ------------------------------------------------------------------ */
 /* Moods, activities, rituals                                          */

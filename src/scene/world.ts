@@ -10,7 +10,7 @@ import type {
 } from '../../shared/types';
 import { DOORWAYS, NAV_BY_ID, ROOMS, WORLD_OBJECTS } from '../../shared/world';
 import { CharacterActor } from './actor';
-import { buildDecor, buildFurniture, createMaterials, type Materials } from './furniture';
+import { buildDecor, buildFurniture, createMaterials, updateMaterials, type Materials } from './furniture';
 import { skyTexture } from './textures';
 import { ambienceAt, cloneAmbience, lerpAmbience, type Ambience } from './ambience';
 import { buildTrace, type Trace } from './traces';
@@ -41,14 +41,10 @@ export interface WorldCallbacks {
   onGift: (id: string) => void;
   onCharacter: (userId: string) => void;
   onFloor: (room: RoomId, x: number, z: number) => void;
-}
-
-export interface ActorDescriptor {
-  userId: string;
-  appearance: Appearance;
-  nav: string;
-  pose: PoseKey;
-  mood: MoodKey | null;
+  /** A destination could not be reached; the body stayed where it was. */
+  onBlocked?: (reason: string) => void;
+  /** A body actually reached a node (not merely intended to). */
+  onActorArrived?: (userId: string, nav: string, room: RoomId) => void;
 }
 
 function disposeObject(object: THREE.Object3D): void {
@@ -91,12 +87,25 @@ export class World {
   private giftRoot = new THREE.Group();
   private actors = new Map<string, CharacterActor>();
   private selfId: string | null = null;
-  private selfDescriptor: ActorDescriptor | null = null;
-  private partnerDescriptor: ActorDescriptor | null = null;
   private decor: DecorView[] = [];
   private gifts: GiftView[] = [];
   private placing: string | null = null;
+  /** Camera target (may be animating towards it). */
   private focusRoom: RoomId = 'living';
+  /** Room whose framing and hit-testing are actually settled on screen. */
+  private displayedRoom: RoomId = 'living';
+  private targetRoom: RoomId = 'living';
+  private transitionState: 'idle' | 'transitioning' = 'idle';
+  private doorLeaves = new Map<
+    string,
+    { hinge: THREE.Group; angle: number; target: number; openAngle: number }
+  >();
+  private doorTimers = new Map<string, number>();
+  private loopRunning = false;
+  private lastFrameAt = 0;
+  private activeUntil = 0;
+  private ambienceUntil = 0;
+  private dustTime = 0;
   private focusPoint = new THREE.Vector3();
   private zoom = 4.55;
   private transition: {
@@ -180,6 +189,8 @@ export class World {
     this.scene.add(this.giftRoot);
     this.scene.add(this.traceRoot);
     this.materials = createMaterials(config);
+    this.displayedRoom = room;
+    this.targetRoom = room;
     this.build();
     this.resize();
     this.focusRoomNow(room);
@@ -197,7 +208,8 @@ export class World {
     document.addEventListener('visibilitychange', this.visibilityHandler);
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(container);
-    this.renderer.setAnimationLoop(this.tick);
+    // Demand-based rendering: the scene sleeps once it is visually settled.
+    this.invalidate(1800);
   }
 
   /* ---------------------------------------------------------------- */
@@ -205,6 +217,9 @@ export class World {
   /* ---------------------------------------------------------------- */
 
   private build(): void {
+    for (const timer of this.doorTimers.values()) window.clearTimeout(timer);
+    this.doorTimers.clear();
+    this.doorLeaves.clear();
     this.layout.clear();
     this.pickables = [];
     this.floorMeshes = [];
@@ -226,26 +241,6 @@ export class World {
     this.addGifts();
     this.addDust();
     this.addTraces();
-  }
-
-  private rebuild(): void {
-    const self = this.selfDescriptor;
-    const partner = this.partnerDescriptor;
-    for (const actor of this.actors.values()) actor.dispose();
-    this.actors.clear();
-    this.selfDescriptor = null;
-    this.partnerDescriptor = null;
-    disposeObject(this.layout);
-    disposeObject(this.decorRoot);
-    disposeObject(this.giftRoot);
-    this.materials = createMaterials(this.config);
-    this.build();
-    if (self) this.setSelf(self.userId, self.appearance, self.nav, self.pose, self.mood, true);
-    if (partner) {
-      this.setPartner(partner.userId, partner.appearance, partner.nav, partner.pose, partner.mood, true);
-    }
-    this.applyVisibility();
-    this.renderer.render(this.scene, this.camera);
   }
 
   private addLighting(): void {
@@ -618,52 +613,80 @@ export class World {
 
   private addDoorways(): void {
     const trim = this.materials.trim;
-    for (const doorway of DOORWAYS) {
-      if (doorway.id === 'door.balcony') continue;
-      const { x } = doorway.a;
-      const group = new THREE.Group();
-      for (const side of [-1, 1]) {
-        const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.12, 0.26), trim);
-        jamb.position.set(side * 0.62, 1.06, 0);
-        group.add(jamb);
-      }
-      const header = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.09, 0.26), trim);
-      header.position.set(0, 2.12, 0);
-      group.add(header);
-      const slab = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.04, 0.045), this.materials.oak);
-      slab.position.set(-0.57, 1.02, 0.06);
-      const hinge = new THREE.Group();
-      hinge.position.set(0.58, 0, 0.06);
-      hinge.rotation.y = doorway.id === 'door.kitchen' ? -1.05 : 0.9;
-      hinge.add(slab);
-      group.add(hinge);
-      const knob = new THREE.Mesh(new THREE.SphereGeometry(0.028, 10, 8), this.materials.brass);
-      knob.position.set(-1.02, 0, 0.05);
-      slab.add(knob);
-      group.position.set(x, 0, doorway.a.z - 0.04);
-      this.layout.add(group);
+    const invisible = () => new THREE.MeshBasicMaterial({ visible: false });
+    const hotspot = (id: string, room: RoomId, x: number, z: number, w: number, d: number) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, 2.2, d), invisible());
+      mesh.position.set(x, 1.1, z);
+      mesh.userData = { kind: 'door', id, room };
+      this.layout.add(mesh);
+      this.pickables.push(mesh);
+    };
 
-      const hotspot = new THREE.Mesh(
-        new THREE.BoxGeometry(1.35, 2.2, 0.7),
-        new THREE.MeshBasicMaterial({ visible: false }),
+    for (const doorway of DOORWAYS) {
+      const { x } = doorway.a;
+      if (!doorway.sliding) {
+        const group = new THREE.Group();
+        for (const side of [-1, 1]) {
+          const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.12, 0.26), trim);
+          jamb.position.set(side * 0.62, 1.06, 0);
+          group.add(jamb);
+        }
+        const header = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.09, 0.26), trim);
+        header.position.set(0, 2.12, 0);
+        group.add(header);
+        const slab = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.04, 0.045), this.materials.oak);
+        slab.position.set(-0.57, 1.02, 0.06);
+
+        // A real hinge: the leaf starts closed and swings into its room when
+        // the portal is used, then settles shut again.
+        const hinge = new THREE.Group();
+        hinge.position.set(doorway.hinge * 0.58, 0, 0.06);
+        hinge.rotation.y = 0;
+        hinge.add(slab);
+        group.add(hinge);
+        const openAngle = doorway.hinge * 1.18;
+        this.doorLeaves.set(doorway.id, { hinge, angle: 0, target: 0, openAngle });
+
+        const knob = new THREE.Mesh(new THREE.SphereGeometry(0.028, 10, 8), this.materials.brass);
+        knob.position.set(doorway.hinge * 1.02, 1.02, 0.05);
+        slab.add(knob);
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.86, 0.012), this.materials.darkWood);
+        panel.position.set(-0.57, 0.25, 0.03);
+        slab.add(panel);
+        group.position.set(x, 0, doorway.a.z - 0.04);
+        this.layout.add(group);
+      }
+
+      // Both sides of every threshold are real portals. Tapping from the
+      // destination room returns to the source room.
+      hotspot(doorway.id, doorway.from, x, doorway.a.z, doorway.sliding ? 0.7 : 1.35, doorway.sliding ? 1.5 : 0.7);
+      hotspot(
+        doorway.id,
+        doorway.to,
+        doorway.b.x,
+        doorway.b.z,
+        doorway.sliding ? 0.9 : 1.35,
+        doorway.sliding ? 1.6 : 0.8,
       );
-      hotspot.position.set(x, 1.1, doorway.a.z);
-      hotspot.userData = { kind: 'door', id: doorway.id, room: doorway.from };
-      this.layout.add(hotspot);
-      this.pickables.push(hotspot);
     }
-    // balcony door hotspot
-    const balconyDoor = DOORWAYS.find((door) => door.id === 'door.balcony');
-    if (balconyDoor) {
-      const hotspot = new THREE.Mesh(
-        new THREE.BoxGeometry(0.7, 2.2, 1.5),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
-      hotspot.position.set(8.1, 1.1, 2.5);
-      hotspot.userData = { kind: 'door', id: balconyDoor.id, room: 'living' };
-      this.layout.add(hotspot);
-      this.pickables.push(hotspot);
-    }
+  }
+
+  private openDoor(id: string): void {
+    const leaf = this.doorLeaves.get(id);
+    if (!leaf) return;
+    leaf.target = leaf.openAngle;
+    const existing = this.doorTimers.get(id);
+    if (existing !== undefined) window.clearTimeout(existing);
+    this.doorTimers.set(
+      id,
+      window.setTimeout(() => {
+        this.doorTimers.delete(id);
+        const current = this.doorLeaves.get(id);
+        if (current) current.target = 0;
+        this.invalidate(900);
+      }, 1500),
+    );
+    this.invalidate(1600);
   }
 
   private addFurniture(): void {
@@ -896,7 +919,7 @@ export class World {
       const group = buildTrace(trace, this.materials);
       group.position.set(trace.x, trace.y ?? 0, trace.z);
       group.userData = { room: trace.room, kind: 'trace' };
-      group.visible = trace.room === this.focusRoom;
+      group.visible = trace.room === this.displayedRoom;
       this.traceRoot.add(group);
     }
   }
@@ -937,9 +960,17 @@ export class World {
 
   setConfig(config: HomeConfig): void {
     if (JSON.stringify(config) === JSON.stringify(this.config)) return;
+    const previous = this.config;
     this.config = config;
-    this.rebuild();
+    // Mutate the shared materials in place: actors keep walking, the camera
+    // keeps its framing and no geometry is disposed.
+    updateMaterials(this.materials, config);
+    if (previous.lamp !== config.lamp) {
+      const color = config.lamp === 'cool' ? 0xcfe0ee : config.lamp === 'soft' ? 0xffcf9c : 0xffb877;
+      for (const light of this.lampLights) light.color.setHex(color);
+    }
     this.applyAmbience(this.ambience);
+    this.invalidate(700);
   }
 
   setTraces(traces: Trace[]): void {
@@ -951,6 +982,7 @@ export class World {
     this.traces = traces;
     this.addTraces();
     this.applyVisibility();
+    this.invalidate(500);
   }
 
   setAmbience(next: Ambience, instant = false): void {
@@ -958,27 +990,36 @@ export class World {
     if (instant || this.reducedMotion) {
       this.ambience = cloneAmbience(next);
       this.applyAmbience(this.ambience);
+      this.ambienceUntil = 0;
+      this.invalidate(600);
+      return;
     }
+    this.ambienceUntil = performance.now() + 1600;
+    this.invalidate(1600);
   }
 
   setDecor(decor: DecorView[]): void {
     this.decor = decor;
     this.addDecor();
+    this.invalidate(500);
   }
 
   setGifts(gifts: GiftView[]): void {
     this.gifts = gifts;
     this.addGifts();
+    this.invalidate(500);
   }
 
   setPlacing(kind: string | null): void {
     this.placing = kind;
     this.container.style.cursor = kind ? 'crosshair' : '';
+    this.invalidate(300);
   }
 
   setReducedMotion(value: boolean): void {
     this.reducedMotion = value;
     if (value) this.pan.targetX = this.pan.targetZ = 0;
+    this.invalidate(400);
   }
 
   private actorFor(
@@ -1009,7 +1050,8 @@ export class World {
       actor.setImmediate(nav, pose);
     } else {
       actor.setAppearance(appearance);
-      actor.setDestination(nav, pose);
+      const result = actor.setDestination(nav, pose);
+      if (!result.ok) this.callbacks.onBlocked?.(result.reason ?? 'unreachable');
     }
     actor.setMood(mood);
     return actor;
@@ -1025,10 +1067,10 @@ export class World {
   ): void {
     const isNew = this.selfId !== userId;
     this.selfId = userId;
-    this.selfDescriptor = { userId, appearance, nav, pose, mood };
     this.actorFor(userId, appearance, nav, pose, mood, immediate || isNew);
     this.addGifts();
     this.applyVisibility();
+    this.invalidate(900);
   }
 
   setPartner(
@@ -1039,9 +1081,14 @@ export class World {
     mood: MoodKey | null,
     immediate = false,
   ): void {
-    this.partnerDescriptor = { userId, appearance, nav, pose, mood };
+    const isNew = !this.actors.has(userId);
     this.actorFor(userId, appearance, nav, pose, mood, immediate);
     this.applyVisibility();
+    if (isNew) {
+      const room = NAV_BY_ID[nav]?.room;
+      if (room) this.callbacks.onActorArrived?.(userId, nav, room);
+    }
+    this.invalidate(900);
   }
 
   removePartner(userId: string): void {
@@ -1050,23 +1097,30 @@ export class World {
       actor.dispose();
       this.actors.delete(userId);
     }
-    this.partnerDescriptor = null;
+    this.invalidate(500);
   }
 
   private applyVisibility(): void {
+    // During a camera move the old and the new room are both legitimately on
+    // screen; hit-testing is locked until the framing settles.
+    const visible = new Set<RoomId>([this.displayedRoom]);
+    if (this.transitionState === 'transitioning') visible.add(this.targetRoom);
     for (const actor of this.actors.values()) {
-      actor.group.visible = actor.visibleIn(this.focusRoom);
+      actor.group.visible = [...visible].some((room) => actor.visibleIn(room));
     }
     for (const child of this.giftRoot.children) {
-      child.visible = child.userData.room === undefined || child.userData.room === this.focusRoom;
+      child.visible = child.userData.room === undefined || visible.has(child.userData.room as RoomId);
     }
     for (const child of this.traceRoot.children) {
-      child.visible = child.userData.room === this.focusRoom;
+      child.visible = visible.has(child.userData.room as RoomId);
     }
   }
 
   focusRoomNow(room: RoomId): void {
     this.focusRoom = room;
+    this.displayedRoom = room;
+    this.targetRoom = room;
+    this.transitionState = 'idle';
     const aspect = this.currentAspect();
     const narrow = aspect < 0.82;
     const base = narrow ? MOBILE_FOCUS[room] : ROOMS[room].focus;
@@ -1076,11 +1130,14 @@ export class World {
     this.zoom = this.roomZoom(room, aspect);
     this.applyCamera();
     this.applyVisibility();
+    this.invalidate(900);
   }
 
   focusRoomAnimated(room: RoomId): void {
-    if (this.focusRoom === room) return;
+    if (this.targetRoom === room && this.displayedRoom === room && this.transitionState === 'idle') return;
+    if (this.targetRoom === room && this.transitionState === 'transitioning') return;
     this.focusRoom = room;
+    this.targetRoom = room;
     const aspect = this.currentAspect();
     const narrow = aspect < 0.82;
     const base = narrow ? MOBILE_FOCUS[room] : ROOMS[room].focus;
@@ -1093,7 +1150,9 @@ export class World {
       start: performance.now(),
       duration: this.reducedMotion ? 1 : 880,
     };
+    this.transitionState = 'transitioning';
     this.applyVisibility();
+    this.invalidate(1400);
   }
 
   private roomZoom(room: RoomId, aspect: number): number {
@@ -1142,6 +1201,7 @@ export class World {
     this.camera.updateProjectionMatrix();
     this.applyCamera();
     this.renderer.render(this.scene, this.camera);
+    this.invalidate(400);
   }
 
   getHeadScreen(userId: string): { x: number; y: number; visible: boolean } | null {
@@ -1184,6 +1244,7 @@ export class World {
   }
 
   private pick(event: PointerEvent): { kind: string; id: string; room: RoomId } | null {
+    if (this.transitionState !== 'idle') return null;
     const ndc = this.pointerNdc(event);
     this.raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), this.camera);
     const hits = [
@@ -1197,27 +1258,30 @@ export class World {
       if (data.kind === 'character') {
         const actor = this.actors.get(id);
         if (!actor || !actor.group.visible) continue;
-        return { kind: 'character', id, room: this.focusRoom };
+        return { kind: 'character', id, room: this.displayedRoom };
       }
-      if (data.room && data.room !== this.focusRoom) continue;
-      return { kind: data.kind, id, room: data.room ?? this.focusRoom };
+      if (data.room && data.room !== this.displayedRoom) continue;
+      return { kind: data.kind, id, room: data.room ?? this.displayedRoom };
     }
     return null;
   }
 
   private pickFloor(event: PointerEvent): { room: RoomId; x: number; z: number } | null {
+    if (this.transitionState !== 'idle') return null;
     const ndc = this.pointerNdc(event);
     this.raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), this.camera);
     const hits = this.raycaster.intersectObjects(this.floorMeshes, false);
     for (const hit of hits) {
       const room = hit.object.userData.room as RoomId;
-      if (room !== this.focusRoom) continue;
+      if (room !== this.displayedRoom) continue;
       return { room, x: hit.point.x, z: hit.point.z };
     }
     return null;
   }
 
   private onPointerDown = (event: PointerEvent): void => {
+    this.invalidate(1200);
+    if (this.transitionState !== 'idle') return;
     this.pointer.downX = event.clientX;
     this.pointer.downY = event.clientY;
     this.pointer.downTime = performance.now();
@@ -1262,6 +1326,7 @@ export class World {
       }
       return;
     }
+    this.invalidate(800);
     if (event.pointerType === 'mouse' && !this.reducedMotion) {
       const rect = this.container.getBoundingClientRect();
       const nx = (event.clientX - rect.left) / rect.width - 0.5;
@@ -1280,6 +1345,8 @@ export class World {
     const wasDragging = this.pointer.dragging;
     this.pointer.dragging = false;
     if (!wasDragging) return;
+    if (this.transitionState !== 'idle') return;
+    this.invalidate(1200);
     const elapsed = performance.now() - this.pointer.downTime;
     if (this.pointer.moved || elapsed > 700) return;
     if (this.placing) {
@@ -1296,7 +1363,11 @@ export class World {
     if (hit.kind === 'object') this.callbacks.onObject(hit.id);
     else if (hit.kind === 'door') {
       const doorway = DOORWAYS.find((door) => door.id === hit.id);
-      if (doorway) this.callbacks.onDoor(doorway.to);
+      if (doorway) {
+        const destination = this.displayedRoom === doorway.to ? doorway.from : doorway.to;
+        this.openDoor(doorway.id);
+        this.callbacks.onDoor(destination);
+      }
     } else if (hit.kind === 'gift') this.callbacks.onGift(hit.id);
     else if (hit.kind === 'character') this.callbacks.onCharacter(hit.id);
   };
@@ -1311,74 +1382,160 @@ export class World {
       this.pan.targetX = 0;
       this.pan.targetZ = 0;
     }
+    this.invalidate(500);
   };
 
   /* ---------------------------------------------------------------- */
   /* Loop                                                              */
   /* ---------------------------------------------------------------- */
 
-  private tick = (): void => {
-    if (this.disposed || this.contextLost) return;
+  /**
+   * Demand-based scheduler. The renderer only runs while something is
+   * visibly changing: a walk, a camera move, a door, a pan, an ambience
+   * transition or a short interaction window. Otherwise it sleeps.
+   */
+  private invalidate(activeMs = 0): void {
     const now = performance.now();
+    if (activeMs > 0) this.activeUntil = Math.max(this.activeUntil, now + activeMs);
+    if (this.disposed || this.contextLost) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.loopRunning) return;
+    this.loopRunning = true;
+    this.lastFrameAt = now;
+    this.renderer.setAnimationLoop(this.tick);
+  }
+
+  private settle(): void {
+    this.loopRunning = false;
+    this.renderer.setAnimationLoop(null);
+  }
+
+  private tick = (): void => {
+    if (this.disposed || this.contextLost) {
+      this.settle();
+      return;
+    }
+    if (document.visibilityState === 'hidden') {
+      this.settle();
+      return;
+    }
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameAt) / 1000));
+    this.lastFrameAt = now;
+    let animating = false;
+
     if (this.transition) {
       const t = Math.min(1, (now - this.transition.start) / this.transition.duration);
       const eased = 1 - Math.pow(1 - t, 3);
       const focus = this.transition.from.clone().lerp(this.transition.to, eased);
       this.focusPoint.copy(focus);
-      this.zoom = this.transition.fromZoom + (this.transition.toZoom - this.transition.fromZoom) * eased;
+      this.zoom =
+        this.transition.fromZoom + (this.transition.toZoom - this.transition.fromZoom) * eased;
       const aspect = this.currentAspect();
       this.camera.left = -this.zoom * aspect;
       this.camera.right = this.zoom * aspect;
       this.camera.top = this.zoom;
       this.camera.bottom = -this.zoom;
       this.camera.updateProjectionMatrix();
-      if (t >= 1) this.transition = null;
+      animating = true;
+      if (t >= 1) {
+        this.transition = null;
+        this.transitionState = 'idle';
+        this.displayedRoom = this.targetRoom;
+        this.applyVisibility();
+      }
     }
-    this.pan.x += (this.pan.targetX - this.pan.x) * 0.12;
-    this.pan.z += (this.pan.targetZ - this.pan.z) * 0.12;
-    this.applyCamera();
-    if (!this.reducedMotion) {
-      lerpAmbience(this.ambience, this.targetAmbience, 0.02);
-      if (this.arrivalDim < 1) this.arrivalDim = Math.min(1, this.arrivalDim + 0.0055);
+
+    // Frame-rate independent smoothing: 120Hz behaves like 60Hz.
+    const panEase = 1 - Math.exp(-12 * dt);
+    const panDx = this.pan.targetX - this.pan.x;
+    const panDz = this.pan.targetZ - this.pan.z;
+    if (Math.abs(panDx) > 0.0004 || Math.abs(panDz) > 0.0004) {
+      this.pan.x += panDx * panEase;
+      this.pan.z += panDz * panEase;
+      animating = true;
+    } else {
+      this.pan.x = this.pan.targetX;
+      this.pan.z = this.pan.targetZ;
     }
-    this.applyAmbience(this.ambience);
-    if (this.dust && this.dustBase && this.dustSeed && !this.reducedMotion) {
+
+    if (this.ambienceUntil > 0) {
+      if (now < this.ambienceUntil) {
+        lerpAmbience(this.ambience, this.targetAmbience, Math.min(1, dt * 4.2));
+      } else {
+        this.ambience = cloneAmbience(this.targetAmbience);
+        this.ambienceUntil = 0;
+      }
+      this.applyAmbience(this.ambience);
+      animating = true;
+    }
+
+    if (this.arrivalDim < 1) {
+      this.arrivalDim = Math.min(1, this.arrivalDim + dt / 2.6);
+      this.applyAmbience(this.ambience);
+      animating = true;
+    }
+
+    for (const leaf of this.doorLeaves.values()) {
+      const delta = leaf.target - leaf.hinge.rotation.y;
+      if (Math.abs(delta) > 0.002) {
+        leaf.hinge.rotation.y += delta * Math.min(1, dt * 10);
+        animating = true;
+      } else if (leaf.hinge.rotation.y !== leaf.target) {
+        leaf.hinge.rotation.y = leaf.target;
+      }
+    }
+
+    if (this.dust && this.dustBase && this.dustSeed && !this.reducedMotion && now < this.activeUntil) {
+      this.dustTime += dt;
       const attr = this.dust.geometry.getAttribute('position') as THREE.BufferAttribute;
-      const time = now * 0.00016;
+      const time = this.dustTime * 0.16;
       for (let i = 0; i < attr.count; i += 1) {
         const seed = this.dustSeed[i];
         attr.setX(i, this.dustBase[i * 3] + Math.sin(time * 1.3 + seed * 8.4) * 0.11);
         attr.setY(i, this.dustBase[i * 3 + 1] + Math.sin(time + seed * 11.2) * 0.15);
       }
       attr.needsUpdate = true;
+      animating = true;
     }
-    for (const actor of this.actors.values()) {
-      if (actor.group.visible) actor.update();
+
+    for (const [userId, actor] of this.actors) {
+      const events = actor.update(now);
+      for (const event of events) {
+        if (event.type === 'arrived') {
+          this.callbacks.onActorArrived?.(userId, event.nav, event.room);
+        }
+      }
+      if (actor.isAnimating) animating = true;
     }
+
+    this.applyCamera();
     this.renderer.render(this.scene, this.camera);
+
+    if (!animating && !this.transition) this.settle();
   };
 
   private handleVisibility(): void {
     if (document.visibilityState === 'hidden') {
-      this.renderer.setAnimationLoop(null);
+      this.settle();
     } else {
       this.setAmbience(ambienceAt(new Date()), true);
-      this.renderer.setAnimationLoop(this.tick);
       this.resize();
+      this.invalidate(1800);
     }
   }
 
   private onContextLost = (event: Event): void => {
     event.preventDefault();
     this.contextLost = true;
-    this.renderer.setAnimationLoop(null);
+    this.settle();
     console.warn('[BAYN] WebGL context lost');
   };
 
   private onContextRestored = (): void => {
     this.contextLost = false;
-    this.renderer.setAnimationLoop(this.tick);
     this.resize();
+    this.invalidate(1200);
     console.info('[BAYN] WebGL context restored');
   };
 
@@ -1388,6 +1545,10 @@ export class World {
       window.clearInterval(this.ambienceTimer);
       this.ambienceTimer = null;
     }
+    for (const timer of this.doorTimers.values()) window.clearTimeout(timer);
+    this.doorTimers.clear();
+    this.doorLeaves.clear();
+    this.loopRunning = false;
     this.renderer.setAnimationLoop(null);
     this.container.removeEventListener('pointerdown', this.onPointerDown);
     this.container.removeEventListener('pointermove', this.onPointerMove);

@@ -3429,3 +3429,163 @@ html[lang='ar'] .arrival-name {
     animation: none;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Scene-first HUD                                                     */
+/* ------------------------------------------------------------------ */
+
+.hud-rooms {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(245, 236, 223, 0.03);
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.hud-rooms:hover {
+  border-color: rgba(201, 164, 107, 0.4);
+  color: var(--cream);
+}
+
+.partner-card.is-compact {
+  max-width: 200px;
+  padding: 5px 9px 5px 5px;
+  gap: 7px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(35, 28, 22, 0.78), rgba(20, 16, 13, 0.74));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
+}
+
+.partner-card.is-compact .partner-overline {
+  display: none;
+}
+
+.partner-card.is-compact .partner-copy strong {
+  font-size: 12.5px;
+}
+
+.partner-card.is-compact .partner-where {
+  max-width: 118px;
+  font-size: 8.5px;
+}
+
+.partner-card.is-compact .partner-avatar-wrap .avatar {
+  width: 34px !important;
+  height: 34px !important;
+}
+
+.partner-card.is-compact .partner-aside .presence-label {
+  display: none;
+}
+
+.self-bar.is-compact {
+  width: min(100%, 560px);
+  padding: 5px 6px;
+  border-radius: 15px;
+}
+
+.self-bar.is-compact .self-copy strong {
+  font-size: 12.5px;
+}
+
+.self-bar.is-compact .chip-btn {
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.self-bar.is-compact .chip-btn strong {
+  font-size: 10px;
+  max-width: 82px;
+}
+
+.room-map {
+  display: grid;
+  gap: 8px;
+}
+
+.room-map-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 13px;
+  text-align: start;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(245, 236, 223, 0.025);
+  color: var(--cream);
+}
+
+.room-map-item:hover {
+  border-color: rgba(201, 164, 107, 0.42);
+  background: rgba(201, 164, 107, 0.05);
+}
+
+.room-map-item.current {
+  border-color: rgba(201, 164, 107, 0.45);
+  background: rgba(201, 164, 107, 0.09);
+}
+
+.room-map-glyph {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  color: var(--brass-bright);
+  background: rgba(201, 164, 107, 0.05);
+}
+
+.room-map-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.room-map-copy strong {
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: 15px;
+}
+
+.room-map-copy em {
+  font-style: normal;
+  font-size: 9.5px;
+  color: var(--muted-2);
+}
+
+@media (max-width: 620px) {
+  .hud-rooms {
+    min-width: 30px;
+    justify-content: center;
+    padding: 0 8px;
+  }
+
+  .hud-rooms span {
+    display: none;
+  }
+
+  .partner-card.is-compact {
+    max-width: 54vw;
+  }
+
+  .partner-card.is-compact .partner-where {
+    max-width: 96px;
+  }
+
+  .self-bar.is-compact {
+    width: 100%;
+  }
+}

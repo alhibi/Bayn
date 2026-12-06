@@ -8,7 +8,8 @@ dashboard.
 [![CI](https://github.com/alhibi/Bayn/actions/workflows/ci.yml/badge.svg)](https://github.com/alhibi/Bayn/actions/workflows/ci.yml)
 &nbsp;·&nbsp; [Live production](https://bayn.freebuff.page) &nbsp;·&nbsp;
 [Architecture](docs/ARCHITECTURE.md) &nbsp;·&nbsp; [Deployment](docs/DEPLOYMENT.md) &nbsp;·&nbsp;
-[Security](docs/SECURITY.md) &nbsp;·&nbsp; [Limitations](docs/LIMITATIONS.md)
+[Security](docs/SECURITY.md) &nbsp;·&nbsp; [Limitations](docs/LIMITATIONS.md) &nbsp;·&nbsp;
+[Changelog](CHANGELOG.md) &nbsp;·&nbsp; [Engineering record](docs/engineering/REPOSITORY_AUDIT.md)
 
 ![The Quiet Flat at 7:42, living room, both characters present](artifacts/final-home-1440.jpg)
 
@@ -33,13 +34,16 @@ dashboard.
 - **One home, exactly two accounts.** The second seat is opened by a single-use, expiring invitation.
   The API, a unique membership index and a D1 trigger all reject a third member.
 - **An isometric apartment** with living room, kitchen, bedroom and balcony, one coherent floor plan,
-  a camera that moves between rooms, walkable navigation and procedural character art.
+  a camera that moves between rooms, typed A* navigation, truthful arrival, bidirectional doors,
+  incremental palette changes and a demand-based renderer that sleeps on a still scene.
 - **Presence derived from realtime membership**, not invented by the client. Mood, activity, room and
-  privacy rules are applied server-side.
+  privacy rules are applied server-side; activities expire from server time and full presence
+  snapshots mark a missing partner offline.
 - **Async conversation**: text with optimistic delivery, retry and deduplication; voice messages with
   waveform, seeking, pause and 1×/1.5×/2× playback.
 - **Shared life**: gifts, memories, wishlist, rituals, home style, decor and outfits.
-- **Mobile-first UI** with English/Arabic RTL, reduced-motion support, safe-area support and a PWA shell.
+- **Mobile-first UI** with English, Arabic RTL and German, reduced-motion support, safe-area support,
+  a scene-first HUD, a single modal stack and a PWA shell.
 
 ## Quick start
 
@@ -113,27 +117,33 @@ src/experience.css Atmosphere, arrival veil and RTL polish layered over the base
 scripts/           Sites bundle builder
 sites-dist/        Generated deployment artifact (not source)
 tests/unit/        Pure domain tests (Vitest)
-.github/           CI — typecheck, unit tests and Sites build on every push
+tests/integration/ Historical Node integration suite (not the deployed backend)
+docs/engineering/  Audit, requirements, plan, decisions, known issues and release evidence
+.github/           CI — typecheck, unit/integration tests and Sites build on every push
 server/            Retired Node implementation, kept only as historical reference; never deployed
 ```
 
 ## Verification actually run
 
 - `npm run typecheck` — clean.
-- `npm run test:unit` — 13 tests (navigation/A*, home config, appearance).
-- `npm run build:sites` — succeeds; Worker bundle is about 76 KiB before assets.
-- Local Worker: health, registration, home, invitation, concurrent acceptance, message, R2 voice
-  upload/read, Range `206`, and export.
-- Deployed Preview: the same API lifecycle over HTTPS, plus realtime with two sessions — presence,
-  message broadcast, typing, reconnect with a fresh ticket, and `403` for a non-member.
-- Deployed Production: page and assets `200`, health `200`, registration, home, realtime ticket and
-  a `ready` WebSocket frame; the throwaway test account was deleted afterwards.
-- Browser: sign-in, home creation, character creation and the Three.js scene load; midday, 21:40 and
-  the arrival veil were checked at phone width with no console errors.
+- `npx vitest run tests/unit` — 67 tests across 10 files: navigation, movement, presence snapshots,
+  byte ranges, compound cursors, outbox, recorder clock, overlay history, locale parity, appearance.
+- `npx tsx --test tests/integration/account-lifecycle.test.ts` — 2 pass. This suite runs the
+  historical `server/` process, not the deployed Worker.
+- `npm run build:sites` — succeeds; `sites-dist/worker.js` is 85.0 KiB, CSS is 30.0 KiB gzipped and
+  the Three.js chunk is 120.1 KiB gzipped.
+- Local Worker (`wrangler dev`, fresh D1/R2): health `200`, page `200` with CSP/HSTS, unauth `401`,
+  register/home/activity `200`, exact 30-minute expiry, cross-origin `403`, invitation and two-seat
+  pairing `200`, partner sees activity, a full home returns `409`, and a state move returns room and
+  revision. The listener was stopped afterwards.
+- The backend stream separately exercised concurrent rituals, cursor paging, range forms, streamed
+  `413` without Content-Length, atomic limits, quota races and account deletion; those deeper
+  concurrency checks were not re-run by the release owner.
 
-Not covered automatically: physical microphones, iOS Safari, flaky-network reconnects, desktop
-re-review after the ambience pass, and every privacy-control combination. See
-[docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+**Not covered:** physical microphones, Android/iOS devices, two-device networks, the 1.1.0 HUD at any
+viewport, long-session memory/thermals, and frame-time measurements. No performance number is
+claimed. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and the exact command log in
+[docs/engineering/RELEASE_VERIFICATION.md](docs/engineering/RELEASE_VERIFICATION.md).
 
 ## Further reading
 
@@ -142,3 +152,9 @@ re-review after the ambience pass, and every privacy-control combination. See
 - [Deployment](docs/DEPLOYMENT.md)
 - [Assets and originality](docs/ASSETS.md)
 - [Limitations](docs/LIMITATIONS.md)
+- [Changelog](CHANGELOG.md)
+- [Repository audit](docs/engineering/REPOSITORY_AUDIT.md)
+- [Requirements matrix](docs/engineering/REQUIREMENTS_MATRIX.md)
+- [Implementation plan](docs/engineering/IMPLEMENTATION_PLAN.md)
+- [Known issues](docs/engineering/KNOWN_ISSUES.md)
+- [Release verification](docs/engineering/RELEASE_VERIFICATION.md)

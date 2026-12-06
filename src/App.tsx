@@ -1,7 +1,8 @@
-import { Component, lazy, Suspense, useEffect, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useEffect, useRef, type ReactNode } from 'react';
 import type { Locale } from '../shared/types';
 import { I18nProvider, useT } from './lib/i18n';
-import { store, useStore } from './lib/store';
+import { panelFromHistoryState, planOverlayTransition } from './lib/overlay-history';
+import { store, useStore, type Panel } from './lib/store';
 import { AuthScreen, Brand, JoinCard, Onboarding } from './ui/auth';
 import { CharacterSetup } from './ui/character';
 import { Button, Toast } from './ui/common';
@@ -17,13 +18,15 @@ let bootStarted = false;
 function detectLocale(): Locale {
   try {
     const saved = localStorage.getItem('bayn:locale');
-    if (saved === 'ar' || saved === 'en') return saved;
+    if (saved === 'ar' || saved === 'en' || saved === 'de') return saved;
   } catch {
     /* private mode */
   }
-  return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('ar')
-    ? 'ar'
-    : 'en';
+  const preferred =
+    typeof navigator !== 'undefined' ? navigator.language.toLowerCase() : '';
+  if (preferred.startsWith('ar')) return 'ar';
+  if (preferred.startsWith('de')) return 'de';
+  return 'en';
 }
 
 export function App() {
@@ -63,18 +66,49 @@ function AppShell() {
     void store.init();
   }, []);
 
+  // One history entry per open overlay. Switching panels replaces it instead
+  // of stacking entries; closing through the UI consumes it with Back.
+  const appliedPanel = useRef<string | null>(null);
+
+  // A reload closes the visible overlay, so a persisted overlay entry would
+  // otherwise make the first Back press do nothing visible.
   useEffect(() => {
-    if (!panel) return;
-    window.history.pushState({ baynPanel: panel }, '');
+    const state = window.history.state as { baynOverlay?: unknown } | null;
+    if (state && typeof state === 'object' && state.baynOverlay === true) {
+      window.history.replaceState({ baynOverlay: false }, '');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (panel === appliedPanel.current) return;
+    const previous = appliedPanel.current;
+    appliedPanel.current = panel;
+    const state = window.history.state as { baynOverlay?: unknown } | null;
+    const hasEntry = Boolean(state && typeof state === 'object' && state.baynOverlay === true);
+    const action = planOverlayTransition(previous, panel, hasEntry);
+    if (action === 'push') {
+      window.history.pushState({ baynOverlay: true, baynPanel: panel }, '');
+    } else if (action === 'replace') {
+      window.history.replaceState({ baynOverlay: true, baynPanel: panel }, '');
+    } else if (action === 'back') {
+      window.history.back();
+    }
   }, [panel]);
 
   useEffect(() => {
-    const onPop = () => {
-      if (store.state.panel) store.setPanel(null);
+    const onPop = (event: PopStateEvent) => {
+      const next = panelFromHistoryState(event.state) as Panel;
+      // The panel change came from history, so the effect above must not
+      // perform another navigation for it.
+      appliedPanel.current = next;
+      store.setPanel(next);
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
+
+  // No optimistic blob URL may outlive the mounted app.
+  useEffect(() => () => store.releaseMedia(), []);
 
   let content: ReactNode;
   if (boot === 'loading') {

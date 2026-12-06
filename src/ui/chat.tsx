@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { Appearance, Locale, MessageView } from '../../shared/types';
-import { normalizePeaks, VoiceRecorder, type RecorderState } from '../lib/audio';
+import { EMPTY_RECORDER_STATE, normalizePeaks, VoiceRecorder, type RecorderState } from '../lib/audio';
 import { clock, dayLabel, duration } from '../lib/format';
 import { useT, type I18n } from '../lib/i18n';
 import { store, useStore, type UiMessage } from '../lib/store';
@@ -51,7 +51,7 @@ function VoicePlayer({ message, t }: { message: UiMessage; t: I18n['t'] }) {
   const [total, setTotal] = useState((voice?.durationMs ?? 0) / 1000);
   const [rate, setRate] = useState(1);
   const [failed, setFailed] = useState(false);
-  const src = message.localUrl ?? (voice ? `/api/voice/${voice.id}` : '');
+  const src = message.localUrl ?? (voice ? `/api/voice/${voice.id}/audio` : '');
   const peaks = useMemo(() => normalizePeaks(voice?.peaks ?? [], 32), [voice?.peaks]);
   const progress = total > 0 ? Math.min(1, position / total) : 0;
 
@@ -325,14 +325,7 @@ export function ChatPanel({ open, onClose }: { open: boolean; onClose: () => voi
   const online = useStore((state) => state.online);
   const [draft, setDraft] = useState('');
   const [recording, setRecording] = useState(false);
-  const [recState, setRecState] = useState<RecorderState>({
-    status: 'idle',
-    durationMs: 0,
-    peaks: [],
-    blob: null,
-    url: null,
-    error: null,
-  });
+  const [recState, setRecState] = useState<RecorderState>({ ...EMPTY_RECORDER_STATE });
   const [sending, setSending] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -346,7 +339,6 @@ export function ChatPanel({ open, onClose }: { open: boolean; onClose: () => voi
   const recorderRef = useRef<VoiceRecorder | null>(null);
   const nearBottom = useRef(true);
   const lastTyping = useRef(0);
-  const lastRecorderEmit = useRef(0);
   const homeId = session?.home?.id ?? 'none';
   const key = draftKey(homeId);
 
@@ -386,34 +378,61 @@ export function ChatPanel({ open, onClose }: { open: boolean; onClose: () => voi
     if (!recording) return;
     const recorder = new VoiceRecorder();
     recorderRef.current = recorder;
-    const unsubscribe = recorder.subscribe((state) => {
-      const now = performance.now();
-      if (state.status === 'recording' && now - lastRecorderEmit.current < 90) return;
-      lastRecorderEmit.current = now;
-      setRecState(state);
-    });
+    const unsubscribe = recorder.subscribe(setRecState);
     void recorder.start();
     return () => {
       unsubscribe();
       recorder.discard();
+      if (recorderRef.current === recorder) recorderRef.current = null;
+    };
+  }, [recording]);
+
+  // Closing the conversation is a recording boundary. A hidden microphone
+  // behind a dismissed panel is never acceptable, so the take is discarded.
+  useEffect(() => {
+    if (open) return;
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    const wasRecording =
+      recorder.value.status === 'recording' || recorder.value.status === 'paused';
+    recorder.discard();
+    recorderRef.current = null;
+    setRecState({ ...EMPTY_RECORDER_STATE });
+    setRecording(false);
+    if (wasRecording) store.toast('chat:recordingDiscarded');
+  }, [open]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const discardForPrivacy = () => {
+      const recorder = recorderRef.current;
+      if (!recorder) return;
+      const wasRecording =
+        recorder.value.status === 'recording' || recorder.value.status === 'paused';
+      recorder.discard();
       recorderRef.current = null;
+      setRecState({ ...EMPTY_RECORDER_STATE });
+      setRecording(false);
+      if (wasRecording) store.toast('chat:recordingDiscarded');
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') discardForPrivacy();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', discardForPrivacy);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', discardForPrivacy);
     };
   }, [recording]);
 
   useEffect(() => {
-    if (recState.error === 'microphone') {
-      store.toast(t('chat.micDenied'));
-      setRecording(false);
-    }
+    if (!recState.error) return;
+    if (recState.error === 'microphone') store.toast(t('chat.micDenied'));
+    else if (recState.error === 'limit') store.toast(t('chat.recordingLimit'));
+    else store.toast(t('chat.failed'));
+    if (recState.error !== 'limit') setRecording(false);
   }, [recState.error, t]);
-
-  useEffect(() => {
-    if (!recording) return;
-    if (recState.status === 'recording' && recState.durationMs >= 60_000) {
-      recorderRef.current?.stop();
-      store.toast(t('chat.recordingLimit'));
-    }
-  }, [recording, recState.status, recState.durationMs, t]);
 
   useEffect(() => {
     const element = inputRef.current;
@@ -491,12 +510,16 @@ export function ChatPanel({ open, onClose }: { open: boolean; onClose: () => voi
   async function sendRecording() {
     const recorder = recorderRef.current;
     const value = recorder?.value;
-    if (!value?.blob) return;
+    // A discarded, empty or zero-duration take is not sendable.
+    if (!value?.blob || value.blob.size === 0 || value.durationMs <= 0) return;
     setSending(true);
     nearBottom.current = true;
-    await store.sendVoice(value.blob, value.durationMs, value.peaks);
-    setSending(false);
-    setRecording(false);
+    try {
+      await store.sendVoice(value.blob, value.durationMs, value.peaks);
+    } finally {
+      setSending(false);
+      setRecording(false);
+    }
   }
 
   function beginMemory(message: UiMessage) {

@@ -80,6 +80,20 @@ export async function deleteAccountCompletely(
     }
   }
 
+  // The user's recordings cascade with the account. Release their committed
+  // bytes from each home's quota ledger before the cascade runs.
+  statements.push(
+    db
+      .prepare(
+        `UPDATE voice_usage SET used_bytes = MAX(0, used_bytes - COALESCE((
+           SELECT SUM(v.size_bytes) FROM voice_messages v
+           WHERE v.user_id = ? AND v.home_id = voice_usage.home_id
+         ), 0))
+         WHERE home_id IN (SELECT DISTINCT home_id FROM voice_messages WHERE user_id = ?)`,
+      )
+      .bind(userId, userId),
+  );
+
   statements.push(db.prepare('DELETE FROM users WHERE id = ?').bind(userId));
   await db.batch(statements);
   return { files: [...files] };

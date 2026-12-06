@@ -247,17 +247,31 @@ router.add('PATCH', '/api/me', async (ctx) => {
   const displayName =
     input.displayName === undefined ? row.display_name : str(input.displayName, 'Name', { min: 1, max: 40 });
   const locale: Locale =
-    input.locale === 'ar' || input.locale === 'en' ? input.locale : (row.locale as Locale);
+    input.locale === 'ar' || input.locale === 'en' || input.locale === 'de'
+      ? input.locale
+      : (row.locale as Locale);
   const settings = normalizedSettings(input.settings, parseSettings(row.settings_json));
-  await run(
-    ctx.db,
-    'UPDATE users SET display_name = ?, locale = ?, settings_json = ?, updated_at = ? WHERE id = ?',
-    displayName,
-    locale,
-    JSON.stringify(settings),
-    now(),
-    row.id,
-  );
+  await ctx.db.batch([
+    ctx.db
+      .prepare(
+        'UPDATE users SET display_name = ?, locale = ?, settings_json = ?, updated_at = ? WHERE id = ?',
+      )
+      .bind(
+        displayName,
+        // The legacy column cannot hold `de` on databases created before
+        // German existed; the override table below is authoritative.
+        locale === 'de' ? 'en' : locale,
+        JSON.stringify(settings),
+        now(),
+        row.id,
+      ),
+    ctx.db
+      .prepare(
+        `INSERT INTO user_locales (user_id, locale) VALUES (?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET locale = excluded.locale`,
+      )
+      .bind(row.id, locale),
+  ]);
   if (ctx.membership) {
     await touchPresence(ctx.db, ctx.membership.homeId, row.id);
     publish(ctx, {
@@ -774,13 +788,16 @@ router.add('POST', '/api/activity', async (ctx) => {
       : null;
   const visibility: Visibility = input.visibility === 'private' ? 'private' : 'shared';
   const startedAt = now();
+  // Expiry is derived on the server. A device clock cannot keep a stale
+  // "studying for 30 minutes" state alive indefinitely.
+  const expiresAt = minutes ? startedAt + minutes * 60_000 : null;
   await run(
     ctx.db,
-    `INSERT INTO member_activity (home_id, user_id, activity_key, label, minutes, visibility, started_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO member_activity (home_id, user_id, activity_key, label, minutes, visibility, started_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(home_id, user_id) DO UPDATE SET activity_key = excluded.activity_key,
        label = excluded.label, minutes = excluded.minutes, visibility = excluded.visibility,
-       started_at = excluded.started_at`,
+       started_at = excluded.started_at, expires_at = excluded.expires_at`,
     membership.homeId,
     user.id,
     key,
@@ -788,8 +805,9 @@ router.add('POST', '/api/activity', async (ctx) => {
     minutes,
     visibility,
     startedAt,
+    expiresAt,
   );
-  const view = { key, label, minutes, visibility, startedAt };
+  const view = { key, label, minutes, visibility, startedAt, expiresAt };
   publish(ctx, { t: 'activity', userId: user.id, activity: view });
   return { activity: view };
 });
@@ -959,7 +977,13 @@ router.add('GET', '/api/export', async (ctx) => {
     );
     data.rituals = await all(
       ctx.db,
-      'SELECT * FROM rituals WHERE home_id = ? ORDER BY created_at ASC',
+      'SELECT id, kind, period_key, prompt, created_at, updated_at FROM rituals WHERE home_id = ? ORDER BY created_at ASC',
+      membership.homeId,
+    );
+    data.ritualEntries = await all(
+      ctx.db,
+      `SELECT e.ritual_id, e.user_id, e.text, e.at FROM ritual_entries e
+       JOIN rituals r ON r.id = e.ritual_id WHERE r.home_id = ? ORDER BY e.at ASC`,
       membership.homeId,
     );
     data.gifts = await all(

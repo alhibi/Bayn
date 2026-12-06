@@ -2,7 +2,7 @@
 // Keeping one vocabulary prevents drift between durable state, the realtime
 // channel and the rendered world.
 
-export type Locale = 'en' | 'ar';
+export type Locale = 'en' | 'ar' | 'de';
 
 export type RoomId = 'living' | 'kitchen' | 'bedroom' | 'balcony';
 
@@ -141,6 +141,8 @@ export interface ActivityView {
   minutes: number | null;
   visibility: Visibility;
   startedAt: number;
+  /** Server-computed expiry. The activity is inactive once this passes. */
+  expiresAt: number | null;
 }
 
 export interface MemberState {
@@ -258,6 +260,16 @@ export interface MessageView {
   voice: VoiceView | null;
 }
 
+/**
+ * Deterministic conversation page. `nextCursor` is an opaque compound
+ * (created_at, id) cursor; timestamps alone are not a stable boundary.
+ */
+export interface MessagePage {
+  messages: MessageView[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
 /* ------------------------------------------------------------------ */
 /* Shared things                                                       */
 /* ------------------------------------------------------------------ */
@@ -348,6 +360,8 @@ export interface PresenceUpdate extends PresenceView {
 
 export type ServerEvent =
   | { t: 'hello'; serverTime: number; presence: PresenceUpdate[] }
+  /** A complete presence snapshot; members absent from it are offline. */
+  | { t: 'presence:sync'; members: PresenceUpdate[] }
   | { t: 'presence'; userId: string; presence: PresenceView; state?: MemberState }
   | { t: 'state'; userId: string; state: MemberState }
   | { t: 'mood'; userId: string; mood: MoodView | null }

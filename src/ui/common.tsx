@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import { DEFAULT_APPEARANCE } from '../../shared/appearance';
 import type { Appearance, PresenceStatus } from '../../shared/types';
 import { useT, type I18n } from '../lib/i18n';
+import { modalStack } from '../lib/modal-stack';
 import { useStore } from '../lib/store';
 import { drawPortrait } from '../scene/character-art';
 
@@ -539,50 +540,22 @@ export function Sheet({
 }) {
   const { t } = useT();
   const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const focusables = () =>
-      Array.from(
-        panelRef.current?.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ) ?? [],
-      ).filter((element) => element.offsetParent !== null);
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const items = focusables();
-      if (!items.length) {
-        event.preventDefault();
-        panelRef.current?.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    document.body.classList.add('sheet-open');
+    // The stack owns Escape, Tab containment, scroll locking, inertness and
+    // focus restoration, so nested sheets cannot fight one another.
+    const remove = modalStack.push({
+      close: () => closeRef.current(),
+      element: () => panelRef.current,
+    });
     const focusTarget = panelRef.current?.querySelector<HTMLElement>(
       '[data-autofocus], input, textarea, button, [href], select, [tabindex]:not([tabindex="-1"])',
     );
     focusTarget?.focus({ preventScroll: true });
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.classList.remove('sheet-open');
-      previouslyFocused?.focus?.({ preventScroll: true });
-    };
-  }, [open, onClose]);
+    return remove;
+  }, [open]);
 
   if (!open) return null;
   return createPortal(

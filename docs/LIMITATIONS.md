@@ -35,10 +35,20 @@ mistaken for a finished production guarantee.
 - **60 fps is a target, not a measured guarantee on every phone.** Device pixel ratio is capped and
   actor redraws are throttled, but this build has not been profiled on physical low-end hardware.
 - **The character is a billboard inside a 3D room.** It is depth-tested and shadowed, not a
-  volumetric model.
+  volumetric model. There is no Blender source or VRM 1.0 asset: the art pipeline is blocked in this
+  environment, not merely unfinished.
 - **Decor placement is floor-only.** No rotation control, wall mounting or collision editing.
-- **Arabic copy is first-pass.** Interface chrome is translated; fashion terms remain English and a
-  native copy edit is still recommended.
+- **Furniture actions are not all real state.** Coffee, tea, cooking, watering, the window and music
+  still produce a pose and a toast; they do not yet create a persistent cup, plant or window state.
+  The plan records this as the next gate.
+- **A door leaf is visual.** Traversal is not blocked while the leaf is mid-swing.
+- **Arabic and German are first-pass.** Both dictionaries are complete and parity-tested; fashion
+  terms remain English and a native copy edit is still recommended.
+- **The 1.1.0 HUD has not been visually reviewed.** It was changed after the last screenshots; the
+  partner chip, compact self strip, four-tab navigation and room-map sheet are implemented, not seen.
+- **No performance measurement.** Demand-based rendering, delta-time smoothing and incremental
+  materials are implemented, but frame time, draw calls, texture memory and long-session heap were
+  not measured on a device.
 - **Cloud browser testing uses software WebGL.** It produced performance warnings and is not a
   substitute for a physical device.
 - **The living light is a designed model.** Dawn and sunset follow the visitor's clock, but the sky
@@ -51,24 +61,23 @@ mistaken for a finished production guarantee.
 ## Verification actually run
 
 - `npm run typecheck` — clean.
-- `npm run test:unit` — 13 tests (navigation/A*, home config, appearance).
-- `npm run build:sites` — succeeds; Worker bundle ~76 KiB plus assets.
-- Local Worker: health, registration, home, invitation, concurrent accept (`200`/`409`), message,
-  R2 upload/read, Range `206`, export.
-- Preview over HTTPS: two accounts, pairing, message, voice/Range, export, tickets.
-- Preview realtime: presence, message broadcast, typing, reconnect with a fresh ticket, non-member
-  `403`.
-- Production: page/assets and health `200`, registration, home, realtime ticket and a `ready`
-  WebSocket frame; the test account was deleted afterwards.
-- Preview browser: sign-in, home creation, character creation, Three.js scene, API collections and
-  ticket. Only a Cloudflare WebGL performance warning appeared in the console.
-- Ambience and traces pass: `typecheck`, 13 unit tests and the Sites build are clean; the cloud
-  browser rendered midday, 21:40 and the arrival veil at phone width with no console errors.
+- `npx vitest run tests/unit` — 67 tests, 10 files.
+- `npx tsx --test tests/integration/account-lifecycle.test.ts` — 2 pass, but this runs the retired
+  `server/` process, not the deployed Worker.
+- `npm run build:sites` — succeeds; `sites-dist/worker.js` 85.0 KiB.
+- Local Worker under `wrangler dev` with fresh D1/R2: health, page with CSP/HSTS, unauth 401,
+  register/home/activity, exact 30-minute expiry, cross-origin 403, invitation, two-seat pairing,
+  partner activity visibility, full-home 409 and a state move.
+- Backend stream (same session, not re-run by the release owner): concurrent rituals, cursor paging,
+  range forms, streamed 413 without Content-Length, atomic limits, quota races and account deletion.
 
-**Not covered automatically:** real microphone capture and playback, two physical devices, iOS
-Safari, flaky-network reconnection, long-duration Three.js memory growth, every privacy-control
-combination and every furniture interaction. These need manual device testing; do not claim them as
-verified.
+The exact command log and bundle sizes are in
+[docs/engineering/RELEASE_VERIFICATION.md](engineering/RELEASE_VERIFICATION.md).
+
+**Not covered:** real microphone capture and playback, two physical devices, iOS Safari, flaky-network
+reconnection, hardware Back, long-duration Three.js memory growth, the 1.1.0 HUD at any viewport,
+every privacy-control combination and every furniture interaction. These need manual device testing;
+do not claim them as verified.
 
 ## Data and recovery
 

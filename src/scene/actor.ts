@@ -1,22 +1,12 @@
 import * as THREE from 'three';
 import type { Appearance, MoodKey, PoseKey, RoomId } from '../../shared/types';
-import { NAV_BY_ID, findPath, roomOfNav } from '../../shared/world';
+import { NAV_BY_ID } from '../../shared/world';
 import { CHAR_H, CHAR_W, drawBlinkFor, drawCharacter } from './character-art';
+import { ActorMotion, type MovementEvent, type MoveResult } from './motion';
 import { easeInOut, expressionForMood, lerpPose, poseFor, type PoseFrame } from './poses';
 
 export const CHAR_PLANE_H = 2.04;
 export const CHAR_PLANE_W = (CHAR_PLANE_H * CHAR_W) / CHAR_H;
-const WALK_SPEED = 0.95;
-
-interface Segment {
-  x0: number;
-  z0: number;
-  x1: number;
-  z1: number;
-  start: number;
-  duration: number;
-  node: string;
-}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -26,6 +16,8 @@ function clamp(value: number, min: number, max: number): number {
  * One animated inhabitant. A plane with a live 2D canvas texture, grounded
  * in the 3D room so furniture correctly occludes it and the contact shadow
  * lands on the floor.
+ *
+ * Position truth lives in ActorMotion: this class only renders it.
  */
 export class CharacterActor {
   readonly group = new THREE.Group();
@@ -33,15 +25,9 @@ export class CharacterActor {
   readonly userId: string;
   appearance: Appearance;
   mood: MoodKey | null;
-  navId: string;
+  private motion: ActorMotion;
   private targetPose: PoseKey = 'idle';
   private pose: PoseKey = 'idle';
-  private walkNode: string;
-  private segments: Segment[] = [];
-  private x = 0;
-  private z = 0;
-  private facing = 1;
-  private wasWalking = false;
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private texture: THREE.CanvasTexture;
@@ -63,14 +49,13 @@ export class CharacterActor {
     this.userId = userId;
     this.appearance = appearance;
     this.mood = mood;
-    this.navId = navId;
-    this.walkNode = navId;
+    this.motion = new ActorMotion(navId);
     this.targetPose = pose;
     this.pose = pose;
-    const node = NAV_BY_ID[navId] ?? NAV_BY_ID['l.entry'];
-    this.x = node.x;
-    this.z = node.z;
     this.blinkOffset = Math.random() * 5;
+
+    const start = this.motion.position;
+    this.group.position.set(start.x, 0, start.z);
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = CHAR_W;
@@ -104,8 +89,26 @@ export class CharacterActor {
 
     this.group.add(this.shadow);
     this.group.add(this.mesh);
-    this.group.position.set(this.x, 0, this.z);
     this.render(true);
+  }
+
+  /** Truthful current location, never the intended destination. */
+  get navId(): string {
+    return this.motion.currentNav;
+  }
+
+  get targetNav(): string {
+    return this.motion.targetNav;
+  }
+
+  get status() {
+    return this.motion.state.status;
+  }
+
+  get isAnimating(): boolean {
+    // A hidden actor must not keep the render loop awake; its pose transition
+    // completes on the next visible frame instead.
+    return this.motion.isMoving || (this.fromFrame !== null && this.group.visible);
   }
 
   private expression() {
@@ -119,9 +122,9 @@ export class CharacterActor {
   }
 
   private currentFrame(time: number): PoseFrame {
-    const node = NAV_BY_ID[this.navId] ?? NAV_BY_ID['l.entry'];
+    const node = NAV_BY_ID[this.motion.currentNav] ?? NAV_BY_ID['l.entry'];
     const seat = node.y || 0.44;
-    const walking = this.segments.length > 0;
+    const walking = this.motion.isMoving;
     const target = poseFor(walking ? 'walk' : this.pose, time, seat, this.expression());
     if (!this.fromFrame) return target;
     const t = clamp((performance.now() - this.transitionStart) / 300, 0, 1);
@@ -133,15 +136,16 @@ export class CharacterActor {
   }
 
   private render(force = false): void {
+    if (!this.group.visible) return;
     const now = performance.now();
-    const interval = this.segments.length ? 42 : 78;
+    const interval = this.motion.isMoving ? 42 : 78;
     if (!force && now - this.lastRaster < interval) return;
     this.lastRaster = now;
     const time = now / 1000 + this.blinkOffset;
     const frame = this.currentFrame(time);
     drawCharacter(this.ctx, this.appearance, frame, {
       blink: drawBlinkFor(time),
-      flip: this.facing < 0,
+      flip: this.motion.position.facing < 0,
     });
     this.texture.needsUpdate = true;
   }
@@ -151,65 +155,33 @@ export class CharacterActor {
     this.transitionStart = performance.now();
   }
 
-  setDestination(navId: string, pose: PoseKey): void {
-    const node = NAV_BY_ID[navId];
-    if (!node) return;
-    const sameNode = navId === this.navId;
-    if (sameNode && this.segments.length === 0) {
-      if (pose !== this.pose) {
-        this.beginTransition();
-        this.targetPose = pose;
-        this.pose = pose;
+  /**
+   * Ask the body to walk to a node. The actor never teleports for an
+   * unreachable target and never claims the room before arrival.
+   */
+  setDestination(navId: string, pose: PoseKey, at = performance.now()): MoveResult {
+    const result = this.motion.moveTo(navId, at);
+    if (result.ok) {
+      if (result.alreadyThere) {
+        if (pose !== this.pose) {
+          this.beginTransition();
+          this.pose = pose;
+        }
       }
-      this.render();
-      return;
+      this.targetPose = pose;
     }
-    this.targetPose = pose;
-    this.navId = navId;
-    if (pose !== this.pose) {
-      this.beginTransition();
-      this.pose = pose;
-    }
-    const path = findPath(this.walkNode, navId);
-    if (path.length <= 1) {
-      this.x = node.x;
-      this.z = node.z;
-      this.walkNode = navId;
-      this.segments = [];
-      this.group.position.set(this.x, 0, this.z);
-      this.render(true);
-      return;
-    }
-    const now = performance.now();
-    const segments: Segment[] = [];
-    let fromX = this.x;
-    let fromZ = this.z;
-    let start = now;
-    for (const id of path.slice(1)) {
-      const next = NAV_BY_ID[id];
-      if (!next) continue;
-      const distance = Math.hypot(next.x - fromX, next.z - fromZ);
-      const duration = Math.max(220, (distance / WALK_SPEED) * 1000);
-      segments.push({ x0: fromX, z0: fromZ, x1: next.x, z1: next.z, start, duration, node: id });
-      start += duration;
-      fromX = next.x;
-      fromZ = next.z;
-    }
-    this.segments = segments;
-    this.render(true);
+    this.render();
+    return result;
   }
 
   setImmediate(navId: string, pose: PoseKey): void {
-    const node = NAV_BY_ID[navId] ?? NAV_BY_ID['l.entry'];
-    this.navId = navId;
-    this.walkNode = navId;
+    this.motion.snapTo(navId);
     this.targetPose = pose;
     this.pose = pose;
-    this.segments = [];
-    this.x = node.x;
-    this.z = node.z;
-    this.group.position.set(this.x, 0, this.z);
     this.fromFrame = null;
+    const position = this.motion.position;
+    this.group.position.set(position.x, 0, position.z);
+    this.shadow.position.y = 0.014;
     this.render(true);
   }
 
@@ -225,51 +197,37 @@ export class CharacterActor {
   }
 
   get room(): RoomId {
-    return NAV_BY_ID[this.navId]?.room ?? 'living';
+    return this.motion.currentRoom;
   }
 
   /** True when the character can be seen from the given room. */
   visibleIn(room: RoomId): boolean {
-    if (roomOfNav(this.walkNode) === room) return true;
-    if (this.segments.some((segment) => NAV_BY_ID[segment.node]?.room === room)) return true;
-    return NAV_BY_ID[this.navId]?.room === room;
+    return this.motion.visibleRooms().has(room);
   }
 
-  update(): void {
-    const now = performance.now();
-    const node = NAV_BY_ID[this.navId] ?? NAV_BY_ID['l.entry'];
-    while (this.segments.length) {
-      const segment = this.segments[0];
-      const t = (now - segment.start) / segment.duration;
-      if (t >= 1) {
-        this.x = segment.x1;
-        this.z = segment.z1;
-        this.walkNode = segment.node;
-        this.segments.shift();
-        continue;
-      }
-      const eased = clamp(t, 0, 1);
-      this.x = segment.x0 + (segment.x1 - segment.x0) * eased;
-      this.z = segment.z0 + (segment.z1 - segment.z0) * eased;
-      if (Math.abs(segment.x1 - segment.x0) > 0.05) {
-        this.facing = segment.x1 < segment.x0 ? -1 : 1;
-      }
-      break;
-    }
-    const walking = this.segments.length > 0;
-    if (this.wasWalking && !walking) {
+  /** Advance movement and animation. Safe while the actor is off-camera. */
+  update(at = performance.now()): MovementEvent[] {
+    const events = this.motion.update(at);
+    const position = this.motion.position;
+    const seated = this.motion.isSeated;
+    const node = NAV_BY_ID[this.motion.currentNav];
+    const floor = seated && node ? node.y : 0;
+    this.group.position.set(position.x, floor, position.z);
+    // Keep the contact shadow on the actual floor even when seated.
+    this.shadow.position.y = 0.014 - floor;
+    this.facingShadow();
+    if (events.some((event) => event.type === 'arrived')) {
       this.pose = this.targetPose;
       this.beginTransition();
     }
-    this.wasWalking = walking;
-    this.group.position.set(this.x, 0, this.z);
-    if (node.seat && !walking) {
-      this.shadow.position.y = 0.014;
-      this.shadow.scale.setScalar(0.92);
-    } else {
-      this.shadow.scale.setScalar(1);
-    }
     this.render();
+    return events;
+  }
+
+  /** Mirror the contact shadow when the body faces the other way. */
+  private facingShadow(): void {
+    const squash = this.motion.position.facing;
+    this.shadow.scale.x = squash === -1 ? -1 : 1;
   }
 
   headScreen(
@@ -277,10 +235,10 @@ export class CharacterActor {
     width: number,
     height: number,
   ): { x: number; y: number; visible: boolean } {
-    const node = NAV_BY_ID[this.navId] ?? NAV_BY_ID['l.entry'];
-    const seated = node.seat && this.segments.length === 0;
+    const node = NAV_BY_ID[this.motion.currentNav] ?? NAV_BY_ID['l.entry'];
+    const seated = this.motion.isSeated;
     const y = seated ? node.y + 0.78 : 1.56 * this.appearance.height;
-    const vector = new THREE.Vector3(this.x, y, this.z).project(camera);
+    const vector = new THREE.Vector3(this.group.position.x, y, this.group.position.z).project(camera);
     return {
       x: (vector.x * 0.5 + 0.5) * width,
       y: (-vector.y * 0.5 + 0.5) * height,

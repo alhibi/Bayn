@@ -1,6 +1,10 @@
 import type { D1Database, R2Bucket } from '@cloudflare/workers-types';
+import { parseByteRange } from './byte-range';
 import { all } from './db';
 import type { Env } from './env';
+
+export { parseByteRange };
+export type { ByteRange } from './byte-range';
 
 const EXT_BY_MIME: Record<string, string> = {
   'audio/webm': 'webm',
@@ -68,26 +72,25 @@ export async function voiceResponse(
 ): Promise<Response | null> {
   const head = await env.FILES.head(key);
   if (!head) return null;
-  const range = request.headers.get('range');
   const headers = new Headers({
     'Content-Type': mime,
-    'Cache-Control': 'private, max-age=3600',
+    // Private voice content must not survive in a shared or long-lived cache.
+    'Cache-Control': 'private, no-store',
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
   });
-  const match = range ? /bytes=(\d*)-(\d*)/.exec(range) : null;
-  if (match) {
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Math.min(Number(match[2]), head.size - 1) : head.size - 1;
-    if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < head.size) {
-      const object = await env.FILES.get(key, { range: { offset: start, length: end - start + 1 } });
-      if (!object) return null;
-      headers.set('Content-Range', `bytes ${start}-${end}/${head.size}`);
-      headers.set('Content-Length', String(end - start + 1));
-      return new Response(object.body, { status: 206, headers });
-    }
+  const range = parseByteRange(request.headers.get('range'), head.size);
+  if (range === 'unsatisfiable') {
     headers.set('Content-Range', `bytes */${head.size}`);
     return new Response(null, { status: 416, headers });
+  }
+  if (range) {
+    const length = range.end - range.start + 1;
+    const object = await env.FILES.get(key, { range: { offset: range.start, length } });
+    if (!object) return null;
+    headers.set('Content-Range', `bytes ${range.start}-${range.end}/${head.size}`);
+    headers.set('Content-Length', String(length));
+    return new Response(object.body, { status: 206, headers });
   }
   const object = await env.FILES.get(key);
   if (!object) return null;
