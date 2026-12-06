@@ -1,0 +1,13 @@
+node_modules
+dist
+sites-dist
+.wrangler
+data
+.env
+.env.local
+*.log
+uploads
+test-results
+playwright-report
+.DS_Store
+/freebuff-sites-build/

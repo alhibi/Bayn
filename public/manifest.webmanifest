@@ -1,0 +1,19 @@
+{
+  "name": "BAYN — Our Little World",
+  "short_name": "BAYN",
+  "description": "A private, persistent home for two people who live apart.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f0d0b",
+  "theme_color": "#0f0d0b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
